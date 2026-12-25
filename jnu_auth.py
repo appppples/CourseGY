@@ -289,6 +289,116 @@ def reload_cdp_jnu_tab(port: int = DEFAULT_CDP_PORT) -> bool:
     return False
 
 
+async def _cdp_assist_target(ws_url: str, preferred_keyword: str = "专业课选课轮次") -> Dict[str, Any]:
+    """
+    在调试浏览器当前页面执行合规辅助点击：
+    1. 若处于 CAS 登录页且已自动填充密码：若存在可见滑块/验证码，立即停止交由人工完成；否则点击「立即登录」。
+    2. 若处于 jwxk.jnu.edu.cn 首页且出现轮次选择弹窗：勾选匹配 preferred_keyword（默认专业课选课轮次）的单选框并点击「确认」。
+    3. 若已在选课主界面（grablessons.do / curriculavariable.do）：直接返回就绪。
+    """
+    import websockets
+
+    js = f"""(() => {{
+        const href = location.href || '';
+        const textAll = document.body ? (document.body.innerText || '') : '';
+        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+
+        // 1. 处于统一身份认证登录页
+        if (href.includes('icas.jnu.edu.cn') || href.includes('/cas/login')) {{
+            // 严格遵守：若页面已弹出滑块拼图/人机验证码，绝不触碰，立刻交由人工完成
+            if (/向右拖动滑块|填充拼图|请完成安全验证|滑动验证/.test(textAll)) {{
+                return JSON.stringify({{stage: 'captcha_required', href, message: '检测到滑块验证码，请在调试浏览器中手动拖动拼图，完成后工作台会自动继续进入选课'}});
+            }}
+            const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
+            if (loginBtn && visible(loginBtn)) {{
+                const pwd = document.querySelector('input[type=password]');
+                if (pwd && !pwd.value) {{
+                    return JSON.stringify({{stage: 'need_password', href, message: '浏览器尚未填充密码，请先在登录页填入或让浏览器自动填充后再点登录'}});
+                }}
+                loginBtn.click();
+                return JSON.stringify({{stage: 'clicked_login', href, message: '已点击「立即登录」，若弹出滑块验证码请手动拖动拼图'}});
+            }}
+            return JSON.stringify({{stage: 'waiting_login', href, message: '当前处于登录页，等待登录完成'}});
+        }}
+
+        // 2. 已进入选课子界面
+        if (href.includes('grablessons.do') || href.includes('curriculavariable.do')) {{
+            return JSON.stringify({{stage: 'already_in_course_page', href, message: '已处于选课页面'}});
+        }}
+
+        // 3. 处于 jwxk.jnu.edu.cn 首页：检测轮次弹窗并选择目标轮次 + 点确认
+        if (href.includes('jwxk.jnu.edu.cn')) {{
+            const radios = [...document.querySelectorAll('input[type=radio][name="electiveBatchSelect"]')].filter(r => !r.disabled);
+            const kw = {json.dumps(preferred_keyword, ensure_ascii=False)};
+            let targetRadio = radios.find(r => (r.closest('tr')?.innerText || '').includes(kw));
+            if (!targetRadio) targetRadio = radios.find(r => (r.closest('tr')?.innerText || '').includes('专业课'));
+            if (!targetRadio && radios.length) targetRadio = radios[radios.length - 1];
+            const confirmBtn = [...document.querySelectorAll('button,a,input[type=button]')].find(el => visible(el) && ((el.innerText || el.value || '').trim() === '确认'));
+
+            if (targetRadio && confirmBtn) {{
+                const rowTitle = (targetRadio.closest('tr')?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+                if (!targetRadio.checked) targetRadio.click();
+                confirmBtn.click();
+                setTimeout(() => {{
+                    const startBtn = document.querySelector('#courseBtn');
+                    if (startBtn && visible(startBtn)) startBtn.click();
+                }}, 400);
+                return JSON.stringify({{stage: 'confirmed_batch', href, batch: rowTitle, message: '已自动选择「' + rowTitle + '」并点击确认进入选课'}});
+            }}
+            const startBtn = document.querySelector('#courseBtn');
+            if (startBtn && visible(startBtn)) {{
+                startBtn.click();
+                return JSON.stringify({{stage: 'confirmed_batch', href, message: '已点击「开始选课」进入选课界面'}});
+            }}
+            if (sessionStorage.getItem('token')) {{
+                return JSON.stringify({{stage: 'home_authenticated', href, message: '已在选课系统首页且拿到 Token'}});
+            }}
+        }}
+        return JSON.stringify({{stage: 'idle', href, message: '未找到可点击的登录或轮次确认按钮'}});
+    }})()"""
+
+    async with websockets.connect(ws_url, max_size=8 * 1024 * 1024, open_timeout=5) as ws:
+        await ws.send(json.dumps({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {"expression": js, "returnByValue": True},
+        }))
+        while True:
+            raw = await asyncio.wait_for(ws.recv(), timeout=5)
+            msg = json.loads(raw)
+            if msg.get("id") == 1:
+                val = msg.get("result", {}).get("result", {}).get("value", "{}")
+                return json.loads(val) if val else {"stage": "idle", "message": "无返回"}
+
+
+def assist_cdp_login(port: int = DEFAULT_CDP_PORT, preferred_keyword: str = "专业课选课轮次") -> Dict[str, Any]:
+    """
+    合规辅助点击登录与选择选课轮次（不识别/不绕过任何验证码；遇滑块立刻停下提醒人工处理）。
+    """
+    base, tabs = list_cdp_tabs(port)
+    if not base:
+        return {"ok": False, "stage": "no_cdp", "message": f"未检测到调试浏览器 (CDP :{port})，请先点击「唤起调试浏览器」"}
+
+    # 优先找 jwxk.jnu.edu.cn，其次找 icas.jnu.edu.cn 登录页
+    pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+    jnu_tabs = [t for t in pages if "jwxk.jnu.edu.cn" in (t.get("url") or "")]
+    cas_tabs = [t for t in pages if "icas.jnu.edu.cn" in (t.get("url") or "") or "/cas/login" in (t.get("url") or "")]
+    ordered = sorted(jnu_tabs, key=lambda t: ("grablessons" in (t.get("url") or ""), "curriculavariable" in (t.get("url") or ""))) + cas_tabs
+    if not ordered:
+        return {"ok": False, "stage": "no_tab", "message": "调试浏览器中未打开暨大登录页或选课页"}
+
+    for tab in ordered:
+        try:
+            ws_url = _fix_ws_url(tab["webSocketDebuggerUrl"], base)
+            res = asyncio.run(_cdp_assist_target(ws_url, preferred_keyword))
+            res["ok"] = res.get("stage") not in ("idle", "need_password")
+            if res.get("stage") != "idle":
+                return res
+        except Exception as exc:
+            return {"ok": False, "stage": "error", "message": f"辅助点击异常: {exc}"}
+    return {"ok": False, "stage": "idle", "message": "当前页面无可点击的登录或轮次确认按钮"}
+
+
 def wait_for_cdp_login(
     port: int = DEFAULT_CDP_PORT,
     auto_launch: bool = True,

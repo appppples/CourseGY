@@ -84,13 +84,25 @@ async function refreshAuth(source='auto',reloadTab=false) {
   return st
 }
 
-function startCdpLoginWatcher() {
+function startCdpLoginWatcher(autoConfirmBatch=true) {
   clearInterval(cdpWatchTimer)
   let tries=0
   cdpWatchTimer=setInterval(async()=>{
     tries++
     if(tries>120){clearInterval(cdpWatchTimer);return}
     try {
+      if(autoConfirmBatch) {
+        const aRes=await postApi('auth/assist-login',{cdp_port:+(s?.cdpPort||9222),preferred_batch:'专业课选课轮次'})
+        if(aRes.stage==='captcha_required' && tries%6===1) notify(aRes.message)
+        if(aRes.stage==='confirmed_batch') notify(aRes.message)
+        if(aRes.auth?.connected && (aRes.stage==='already_in_course_page' || aRes.stage==='confirmed_batch')) {
+          clearInterval(cdpWatchTimer)
+          auth=aRes.auth
+          render()
+          notify(`已自动进入选课并捕获登录态：${auth.student_name} (${auth.student_code})！`)
+          return
+        }
+      }
       const st=await postApi('auth/refresh',{source:'cdp',cdp_port:+(s?.cdpPort||9222)})
       if(st.connected) {
         clearInterval(cdpWatchTimer)
@@ -99,7 +111,7 @@ function startCdpLoginWatcher() {
         notify(`已自动捕获登录态：${st.student_name} (${st.student_code})！`)
       }
     } catch {}
-  },2000)
+  },1800)
 }
 
 function tick() {
@@ -394,6 +406,7 @@ function openConnectionModal() {
     <small>推荐方式：点「一键唤起调试浏览器」扫码登录后，工作台会在 2 秒内自动捕获完整 Cookie（含 HttpOnly）与 Token，无需手动复制 cURL。</small>
     <div class="flow">
       ${btn('launchCdp','一键唤起调试浏览器','','primary')}
+      ${btn('assistLogin','自动点登录 / 进专业课轮次','','tone0')}
       ${btn('refreshCdp','立即自动抓 Token','','tone0')}
       ${btn('reloadCdp','刷新页面续签 Token','','tone1')}
     </div>
@@ -669,7 +682,18 @@ document.addEventListener('click',async ev=>{
         dialog.close()
         render()
         notify(res.message)
-        if(res.ok && !auth.connected) startCdpLoginWatcher()
+        if(res.ok && !auth.connected) startCdpLoginWatcher(true)
+        return
+      }
+      case 'assistLogin':{
+        const res=await postApi('auth/assist-login',{cdp_port:+(s.cdpPort||9222),preferred_batch:'专业课选课轮次'})
+        if(res.auth) auth=res.auth
+        dialog.close()
+        render()
+        notify(res.message||'辅助点击已执行')
+        if(res.stage==='clicked_login' || res.stage==='captcha_required' || res.stage==='confirmed_batch') {
+          startCdpLoginWatcher(true)
+        }
         return
       }
       case 'refreshCdp':dialog.close();return await refreshAuth('cdp',false)

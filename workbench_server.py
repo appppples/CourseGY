@@ -851,6 +851,21 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         st = await asyncio.to_thread(auth_mgr.import_curl, curl_text)
         return web.json_response(st)
 
+    async def auth_assist_login(request: web.Request):
+        body = await request.json() if request.can_read_body else {}
+        port = int(body.get("cdp_port") or auth_mgr.cdp_port or 9222)
+        auth_mgr.cdp_port = port
+        preferred = str(body.get("preferred_batch") or "专业课选课轮次")
+        res = await asyncio.to_thread(jnu_auth.assist_cdp_login, port, preferred)
+        # 若刚点击了登录或确认轮次，稍等片刻尝试顺手刷新一次认证态
+        if res.get("stage") in ("confirmed_batch", "already_in_course_page", "home_authenticated", "clicked_login"):
+            await asyncio.sleep(0.8)
+            st = await asyncio.to_thread(auth_mgr.refresh, "cdp", port, False)
+        else:
+            st = await asyncio.to_thread(auth_mgr.status_dict, True)
+        res["auth"] = st
+        return web.json_response(res)
+
     async def diagnostics(_):
         res = await asyncio.to_thread(auth_mgr.run_diagnostics, catalog_path)
         return web.json_response(res)
@@ -1019,6 +1034,7 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     app.router.add_post("/api/auth/launch-browser", auth_launch)
     app.router.add_post("/api/auth/refresh", auth_refresh)
     app.router.add_post("/api/auth/import-curl", auth_import_curl)
+    app.router.add_post("/api/auth/assist-login", auth_assist_login)
     app.router.add_post("/api/diagnostics", diagnostics)
     app.router.add_post("/api/cloud/scan", cloud_scan)
     app.router.add_post("/api/cloud/selected", cloud_selected)

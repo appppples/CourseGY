@@ -364,6 +364,7 @@ export function settings({s,data,offset,all,auth}) {
       <small>本地目录 ${all.length} 个教学班 · 最近扫描 ${e(data.updated)} · ${e(data.campus)}</small>
       <div class="flow">
         ${btn('launchCdp',icon('globe')+'唤起调试浏览器','','primary')}
+        ${btn('assistLogin',icon('mouse-pointer-click')+'自动点登录 / 进选课','','tone0')}
         ${btn('refreshCdp',icon('key-round')+'自动抓 Token','','tone0')}
         ${btn('openCurl',icon('terminal')+'刷新 / 粘贴 cURL','','tone2')}
         ${btn('openCloudScan',icon('cloud-download')+'云端抓课','','tone1')}
