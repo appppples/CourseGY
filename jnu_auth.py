@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email.utils
 import json
 import os
@@ -379,7 +380,6 @@ def assist_cdp_login(port: int = DEFAULT_CDP_PORT, preferred_keyword: str = "专
     if not base:
         return {"ok": False, "stage": "no_cdp", "message": f"未检测到调试浏览器 (CDP :{port})，请先点击「唤起调试浏览器」"}
 
-    # 优先找 jwxk.jnu.edu.cn，其次找 icas.jnu.edu.cn 登录页
     pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
     jnu_tabs = [t for t in pages if "jwxk.jnu.edu.cn" in (t.get("url") or "")]
     cas_tabs = [t for t in pages if "icas.jnu.edu.cn" in (t.get("url") or "") or "/cas/login" in (t.get("url") or "")]
@@ -397,6 +397,215 @@ def assist_cdp_login(port: int = DEFAULT_CDP_PORT, preferred_keyword: str = "专
         except Exception as exc:
             return {"ok": False, "stage": "error", "message": f"辅助点击异常: {exc}"}
     return {"ok": False, "stage": "idle", "message": "当前页面无可点击的登录或轮次确认按钮"}
+
+
+async def watch_and_fast_assist_cdp(
+    port: int = DEFAULT_CDP_PORT,
+    preferred_keyword: str = "专业课选课轮次",
+    timeout_sec: float = 180.0,
+    on_event=None,
+) -> Dict[str, Any]:
+    """
+    毫秒级（60ms 轮询，复用持久 CDP WebSocket）登录后接力器：
+    - 绝不触碰/识别/绕过滑块验证码！
+    - 在 CAS 登录页被动监听网易易盾 NECaptchaValidate 值或验证成功状态：
+      一旦你手动划完滑块，60ms 内立即自动点击「立即登录」；
+    - 跳到 jwxk.jnu.edu.cn 后，60ms 内秒选「专业课选课轮次」→ 点「确认」→ 点「开始选课」；
+    - 进入 grablessons.do?token=... 后立即提取 Cookie(含HttpOnly) 与 Token 返回！
+    """
+    import websockets
+
+    async def emit(stage: str, message: str):
+        if on_event:
+            try:
+                res = on_event(stage, message)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception:
+                pass
+
+    probe_js = f"""(() => {{
+        const href = location.href || '';
+        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+
+        if (href.includes('icas.jnu.edu.cn') || href.includes('/cas/login')) {{
+            const neInput = document.querySelector('input[name="NECaptchaValidate"], #code');
+            const neVal = (neInput && neInput.value || '').trim();
+            const yidunSuccess = !!document.querySelector('.yidun--success, .yidun_tips__text')?.innerText?.includes('成功');
+            const bodyTxt = document.body ? (document.body.innerText || '') : '';
+            const captchaShowing = /向右拖动滑块|填充拼图|请完成安全验证|滑动验证/.test(bodyTxt) && !yidunSuccess && !neVal;
+            const pwd = document.querySelector('input[type=password]');
+            const hasPwd = !!(pwd && pwd.value);
+            const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
+            const hasLoginBtn = !!(loginBtn && visible(loginBtn));
+            return JSON.stringify({{
+                page: 'cas', href, neVal: !!neVal, yidunSuccess, captchaShowing, hasPwd, hasLoginBtn
+            }});
+        }}
+
+        if (href.includes('grablessons.do') || href.includes('curriculavariable.do')) {{
+            let token = '';
+            try {{ token = sessionStorage.getItem('token') || ''; }} catch(e) {{}}
+            if (!token) {{
+                const m = href.match(/[?&]token=([^&#]+)/);
+                if (m) token = decodeURIComponent(m[1]);
+            }}
+            return JSON.stringify({{page: 'course', href, hasToken: !!token}});
+        }}
+
+        if (href.includes('jwxk.jnu.edu.cn')) {{
+            const radios = [...document.querySelectorAll('input[type=radio][name="electiveBatchSelect"]')].filter(r => !r.disabled);
+            const confirmBtn = [...document.querySelectorAll('button,a,input[type=button]')].find(el => visible(el) && ((el.innerText || el.value || '').trim() === '确认'));
+            const startBtn = document.querySelector('#courseBtn');
+            return JSON.stringify({{
+                page: 'jwxk_home',
+                href,
+                hasModal: !!(radios.length && confirmBtn),
+                hasStartBtn: !!(startBtn && visible(startBtn)),
+                hasToken: !!sessionStorage.getItem('token')
+            }});
+        }}
+
+        return JSON.stringify({{page: 'other', href}});
+    }})()"""
+
+    click_login_js = """(() => {
+        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
+        if (loginBtn && visible(loginBtn)) { loginBtn.click(); return true; }
+        return false;
+    })()"""
+
+    click_batch_js = f"""(() => {{
+        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const kw = {json.dumps(preferred_keyword, ensure_ascii=False)};
+        const radios = [...document.querySelectorAll('input[type=radio][name="electiveBatchSelect"]')].filter(r => !r.disabled);
+        let target = radios.find(r => (r.closest('tr')?.innerText || '').includes(kw));
+        if (!target) target = radios.find(r => (r.closest('tr')?.innerText || '').includes('专业课'));
+        if (!target && radios.length) target = radios[radios.length - 1];
+        const confirmBtn = [...document.querySelectorAll('button,a,input[type=button]')].find(el => visible(el) && ((el.innerText || el.value || '').trim() === '确认'));
+        if (target && confirmBtn) {{
+            if (!target.checked) target.click();
+            confirmBtn.click();
+            return (target.closest('tr')?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 42);
+        }}
+        return '';
+    }})()"""
+
+    click_start_js = """(() => {
+        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const btn = document.querySelector('#courseBtn');
+        if (btn && visible(btn)) { btn.click(); return true; }
+        return false;
+    })()"""
+
+    deadline = time.monotonic() + timeout_sec
+    last_stage = ""
+    clicked_login_at = 0.0
+    clicked_batch_at = 0.0
+    clicked_start_at = 0.0
+    ws = None
+    ws_target_url = ""
+    msg_id = 0
+
+    async def eval_on_ws(sock, expr: str):
+        nonlocal msg_id
+        msg_id += 1
+        rid = msg_id
+        await sock.send(json.dumps({
+            "id": rid,
+            "method": "Runtime.evaluate",
+            "params": {"expression": expr, "returnByValue": True},
+        }))
+        while True:
+            raw = await asyncio.wait_for(sock.recv(), timeout=3)
+            msg = json.loads(raw)
+            if msg.get("id") == rid:
+                return msg.get("result", {}).get("result", {}).get("value")
+
+    try:
+        while time.monotonic() < deadline:
+            # 1. 确保连上了正确的目标标签页（复用同一 WebSocket，减少握手开销）
+            if ws is None:
+                base, tabs = await asyncio.to_thread(list_cdp_tabs, port)
+                if not base:
+                    return {"ok": False, "stage": "no_cdp", "message": f"未检测到调试浏览器 (CDP :{port})"}
+                pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+                jnu_tabs = [t for t in pages if "jwxk.jnu.edu.cn" in (t.get("url") or "")]
+                cas_tabs = [t for t in pages if "icas.jnu.edu.cn" in (t.get("url") or "") or "/cas/login" in (t.get("url") or "")]
+                pick = (jnu_tabs + cas_tabs)[0] if (jnu_tabs + cas_tabs) else None
+                if not pick:
+                    await asyncio.sleep(0.15)
+                    continue
+                ws_target_url = _fix_ws_url(pick["webSocketDebuggerUrl"], base)
+                try:
+                    ws = await websockets.connect(ws_target_url, max_size=8 * 1024 * 1024, open_timeout=3)
+                except Exception:
+                    ws = None
+                    await asyncio.sleep(0.15)
+                    continue
+
+            try:
+                raw_state = await eval_on_ws(ws, probe_js)
+                st = json.loads(raw_state) if isinstance(raw_state, str) else {}
+            except Exception:
+                # 跨域名跳转瞬间（icas -> jwxk）上下文可能重建，立刻重连
+                with contextlib.suppress(Exception):
+                    await ws.close()
+                ws = None
+                await asyncio.sleep(0.06)
+                continue
+
+            page_kind = st.get("page")
+
+            if page_kind == "cas":
+                now = time.monotonic()
+                if st.get("neVal") or st.get("yidunSuccess"):
+                    # 检测到你刚手动划完滑块！立刻秒点「立即登录」
+                    if st.get("hasLoginBtn") and (now - clicked_login_at > 1.2):
+                        clicked = await eval_on_ws(ws, click_login_js)
+                        if clicked:
+                            clicked_login_at = now
+                            last_stage = "clicked_login"
+                            await emit("clicked_login", "检测到滑块已通过，已秒点「立即登录」跳转中...")
+                else:
+                    if last_stage != "waiting_captcha":
+                        last_stage = "waiting_captcha"
+                        tip = "检测到登录页滑块，等你手动划完后将 60ms 内自动秒点登录并进选课！"
+                        if not st.get("hasPwd"):
+                            tip = "请确认密码已填充并手动划完滑块，划完后将自动秒点登录并进选课！"
+                        await emit("waiting_captcha", tip)
+                await asyncio.sleep(0.06)
+                continue
+
+            if page_kind == "jwxk_home":
+                now = time.monotonic()
+                if st.get("hasModal") and (now - clicked_batch_at > 1.0):
+                    chosen = await eval_on_ws(ws, click_batch_js)
+                    if chosen:
+                        clicked_batch_at = now
+                        last_stage = "confirmed_batch"
+                        await emit("confirmed_batch", f"已秒选「{chosen}」并确认，准备进入选课页...")
+                elif st.get("hasStartBtn") and (now - clicked_start_at > 1.0):
+                    clicked = await eval_on_ws(ws, click_start_js)
+                    if clicked:
+                        clicked_start_at = now
+                        last_stage = "clicked_start"
+                        await emit("clicked_start", "已秒点「开始选课」，正在跳转抓 Token...")
+                await asyncio.sleep(0.06)
+                continue
+
+            if page_kind == "course" and st.get("hasToken"):
+                await emit("ready", "已进入选课页面，正在提取完整 Cookie 与 Token...")
+                return {"ok": True, "stage": "ready", "href": st.get("href", ""), "message": "已自动完成登录接力并进入选课页面！"}
+
+            await asyncio.sleep(0.08)
+
+        return {"ok": False, "stage": "timeout", "message": "等待登录接力超时，请重新点击「自动点登录 / 进选课」"}
+    finally:
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close()
 
 
 def wait_for_cdp_login(

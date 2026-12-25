@@ -138,6 +138,15 @@ function connect() {
   }
   ws.onmessage=ev=>{
     const m=JSON.parse(ev.data)
+    if(m.type==='assist') {
+      notify(m.message)
+      return
+    }
+    if(m.type==='assist_done') {
+      if(m.auth) { auth=m.auth; sync().finally(()=>render()) }
+      notify(m.message)
+      return
+    }
     if(m.type==='step') {
       run.steps[m.group]=m
       run.log.unshift(`${time()}  ${m.cid}  P${m.rank} ${m.phase}${m.detail?' · '+m.detail:''}`)
@@ -677,12 +686,11 @@ document.addEventListener('click',async ev=>{
       case 'command':return go(1)
       case 'connection':await fetchAuthStatus(true);return openConnectionModal()
       case 'launchCdp':{
-        const res=await postApi('auth/launch-browser',{cdp_port:+(s.cdpPort||9222)})
+        const res=await postApi('auth/launch-browser',{cdp_port:+(s.cdpPort||9222),preferred_batch:'专业课选课轮次'})
         auth=res.auth||auth
         dialog.close()
         render()
         notify(res.message)
-        if(res.ok && !auth.connected) startCdpLoginWatcher(true)
         return
       }
       case 'assistLogin':{
@@ -690,10 +698,7 @@ document.addEventListener('click',async ev=>{
         if(res.auth) auth=res.auth
         dialog.close()
         render()
-        notify(res.message||'辅助点击已执行')
-        if(res.stage==='clicked_login' || res.stage==='captcha_required' || res.stage==='confirmed_batch') {
-          startCdpLoginWatcher(true)
-        }
+        notify(res.message||'已开启极速接力监听')
         return
       }
       case 'refreshCdp':dialog.close();return await refreshAuth('cdp',false)

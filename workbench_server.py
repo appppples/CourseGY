@@ -773,6 +773,49 @@ async def run_live_snatch(
 def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path: Path = CURL_FILE) -> web.Application:
     app = web.Application(middlewares=[local_only], client_max_size=2**20)
     auth_mgr = AuthManager(curl_path=curl_path)
+    active_sockets: set[web.WebSocketResponse] = set()
+    assist_task_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+
+    async def broadcast(payload: Dict[str, Any]):
+        for sock in list(active_sockets):
+            if sock.closed:
+                active_sockets.discard(sock)
+                continue
+            with contextlib.suppress(ConnectionError, RuntimeError):
+                await sock.send_json(payload)
+
+    def start_fast_assist_bg(port: int, preferred: str = "专业课选课轮次"):
+        old = assist_task_holder.get("task")
+        if old and not old.done():
+            old.cancel()
+
+        async def _runner():
+            try:
+                async def on_evt(stage: str, message: str):
+                    await broadcast({"type": "assist", "stage": stage, "message": message})
+
+                res = await jnu_auth.watch_and_fast_assist_cdp(
+                    port=port,
+                    preferred_keyword=preferred,
+                    timeout_sec=180.0,
+                    on_event=on_evt,
+                )
+                if res.get("ok"):
+                    st = await asyncio.to_thread(auth_mgr.refresh, "cdp", port, False)
+                    await broadcast({
+                        "type": "assist_done",
+                        "ok": bool(st.get("connected")),
+                        "message": f"秒接力完成！已自动认证：{st['student_name']} ({st['student_code']})" if st.get("connected") else res.get("message", ""),
+                        "auth": st,
+                    })
+                else:
+                    await broadcast({"type": "assist_done", "ok": False, "message": res.get("message", "接力结束")})
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                await broadcast({"type": "assist_done", "ok": False, "message": f"接力异常: {exc}"})
+
+        assist_task_holder["task"] = asyncio.create_task(_runner())
 
     async def catalog(_):
         if not catalog_path.exists():
@@ -831,9 +874,11 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         auth_mgr.cdp_port = port
         ok = await asyncio.to_thread(jnu_auth.launch_debug_browser, port)
         st = await asyncio.to_thread(auth_mgr.status_dict, True)
+        if ok and not st.get("connected"):
+            start_fast_assist_bg(port, str(body.get("preferred_batch") or "专业课选课轮次"))
         return web.json_response({
             "ok": ok,
-            "message": f"调试浏览器已在端口 {port} 就绪，请在弹出的窗口中扫码登录教务系统" if ok else "未能启动调试浏览器，请检查浏览器路径",
+            "message": f"调试浏览器已就绪 (:{port})！请手动划完滑块，划完后 60ms 内自动秒点登录并进专业课轮次" if ok else "未能启动调试浏览器，请检查浏览器路径",
             "auth": st,
         })
 
@@ -856,15 +901,19 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         port = int(body.get("cdp_port") or auth_mgr.cdp_port or 9222)
         auth_mgr.cdp_port = port
         preferred = str(body.get("preferred_batch") or "专业课选课轮次")
-        res = await asyncio.to_thread(jnu_auth.assist_cdp_login, port, preferred)
-        # 若刚点击了登录或确认轮次，稍等片刻尝试顺手刷新一次认证态
-        if res.get("stage") in ("confirmed_batch", "already_in_course_page", "home_authenticated", "clicked_login"):
-            await asyncio.sleep(0.8)
-            st = await asyncio.to_thread(auth_mgr.refresh, "cdp", port, False)
-        else:
-            st = await asyncio.to_thread(auth_mgr.status_dict, True)
-        res["auth"] = st
-        return web.json_response(res)
+        if not await asyncio.to_thread(jnu_auth.is_cdp_available, port):
+            return web.json_response({
+                "ok": False, "stage": "no_cdp",
+                "message": f"未检测到调试浏览器 (:{port})，请先点「唤起调试浏览器」",
+                "auth": await asyncio.to_thread(auth_mgr.status_dict, True),
+            })
+        start_fast_assist_bg(port, preferred)
+        return web.json_response({
+            "ok": True,
+            "stage": "watching",
+            "message": "已开启 60ms 极速接力监听：你划完滑块瞬间将自动点登录 → 选专业课轮次 → 点确认 → 进选课并抓 Token！",
+            "auth": await asyncio.to_thread(auth_mgr.status_dict, True),
+        })
 
     async def diagnostics(_):
         res = await asyncio.to_thread(auth_mgr.run_diagnostics, catalog_path)
@@ -974,6 +1023,7 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     async def socket_handler(request: web.Request):
         ws = web.WebSocketResponse(heartbeat=25, max_msg_size=65536)
         await ws.prepare(request)
+        active_sockets.add(ws)
         task: Optional[asyncio.Task] = None
 
         async def stop():
@@ -1023,6 +1073,7 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                 except (ValueError, TypeError, KeyError, OSError) as exc:
                     await ws.send_json({"type": "error", "message": str(exc) or "仅支持本地目录中的有效队列"})
         finally:
+            active_sockets.discard(ws)
             await stop()
         return ws
 
