@@ -149,19 +149,16 @@ class AuthManager:
         self.last_error: str = ""
 
     def _cdp_tab_summary(self, port: int) -> Dict[str, Any]:
-        cdp_open = jnu_auth.is_cdp_available(port)
+        base, tabs = jnu_auth.list_cdp_tabs(port)
+        cdp_open = base is not None
         jnu_tab = False
         tab_title = ""
         if cdp_open:
-            try:
-                tabs = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=1.5, proxies=jnu_auth.NO_PROXY).json()
-                for t in tabs:
-                    if t.get("type") == "page" and "jwxk.jnu.edu.cn" in (t.get("url") or ""):
-                        jnu_tab = True
-                        tab_title = t.get("title") or ""
-                        break
-            except Exception:
-                pass
+            for t in tabs:
+                if t.get("type") == "page" and "jwxk.jnu.edu.cn" in (t.get("url") or ""):
+                    jnu_tab = True
+                    tab_title = t.get("title") or ""
+                    break
         return {"cdp_open": cdp_open, "jnu_tab": jnu_tab, "tab_title": tab_title}
 
     def status_dict(self, probe_cdp: bool = True) -> Dict[str, Any]:

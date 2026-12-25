@@ -81,15 +81,48 @@ def find_browser_executable() -> Optional[str]:
     return None
 
 
-NO_PROXY = {"http": None, "https": None}
+_LOCAL_SESSION = requests.Session()
+_LOCAL_SESSION.trust_env = False
+
+
+def _cdp_host_urls(port: int) -> List[str]:
+    return [f"http://127.0.0.1:{port}", f"http://[::1]:{port}"]
+
+
+def cdp_base_url(port: int = DEFAULT_CDP_PORT) -> Optional[str]:
+    """探测本地 CDP 端点（同时兼容 IPv4 127.0.0.1 与 IPv6 [::1]，避免 9222 被其他本地进程占用 IPv4 时误判）。"""
+    for base in _cdp_host_urls(port):
+        try:
+            r = _LOCAL_SESSION.get(f"{base}/json/version", timeout=0.4)
+            if r.status_code == 200 and "webSocketDebuggerUrl" in r.text:
+                return base
+        except Exception:
+            continue
+    return None
+
+
+def list_cdp_tabs(port: int = DEFAULT_CDP_PORT) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+    base = cdp_base_url(port)
+    if not base:
+        return None, []
+    try:
+        tabs = _LOCAL_SESSION.get(f"{base}/json/list", timeout=1.5).json()
+        return base, (tabs if isinstance(tabs, list) else [])
+    except Exception:
+        return base, []
+
+
+def _fix_ws_url(ws_url: str, base: str) -> str:
+    """若 CDP 实际监听在 IPv6 [::1]，修正 Chromium 返回的 ws://127.0.0.1 地址以免连错进程。"""
+    if "[::1]" in base and "ws://127.0.0.1:" in ws_url:
+        return ws_url.replace("ws://127.0.0.1:", "ws://[::1]:", 1)
+    if "[::1]" in base and "ws://localhost:" in ws_url:
+        return ws_url.replace("ws://localhost:", "ws://[::1]:", 1)
+    return ws_url
 
 
 def is_cdp_available(port: int = DEFAULT_CDP_PORT) -> bool:
-    try:
-        r = requests.get(f"http://127.0.0.1:{port}/json/version", timeout=0.35, proxies=NO_PROXY)
-        return r.status_code == 200
-    except Exception:
-        return False
+    return cdp_base_url(port) is not None
 
 
 def launch_debug_browser(
@@ -185,11 +218,8 @@ async def _cdp_extract_from_target(ws_url: str) -> Tuple[str, str, str, str, str
 
 def try_extract_from_cdp(port: int = DEFAULT_CDP_PORT) -> Optional[AuthContext]:
     """尝试立刻从本地 CDP 调试浏览器抓取 Cookie 和 Token；未登录则返回 None。"""
-    if not is_cdp_available(port):
-        return None
-    try:
-        tabs = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2, proxies=NO_PROXY).json()
-    except Exception:
+    base, tabs = list_cdp_tabs(port)
+    if not base or not tabs:
         return None
 
     # 优先选已经在选课系统页面的 tab
@@ -215,8 +245,9 @@ def try_extract_from_cdp(port: int = DEFAULT_CDP_PORT) -> Optional[AuthContext]:
 
     for tab in candidates:
         try:
+            ws_url = _fix_ws_url(tab["webSocketDebuggerUrl"], base)
             cookie, token, stu_code, campus, href = asyncio.run(
-                _cdp_extract_from_target(tab["webSocketDebuggerUrl"])
+                _cdp_extract_from_target(ws_url)
             )
             if cookie and token:
                 return AuthContext(
@@ -245,13 +276,13 @@ async def _cdp_reload_target(ws_url: str) -> bool:
 
 def reload_cdp_jnu_tab(port: int = DEFAULT_CDP_PORT) -> bool:
     """向调试浏览器中的教务系统标签页发送 Page.reload，尝试利用 CASTGC 无感续签 Token。"""
-    if not is_cdp_available(port):
+    base, tabs = list_cdp_tabs(port)
+    if not base:
         return False
     try:
-        tabs = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2, proxies=NO_PROXY).json()
         for t in tabs:
             if t.get("type") == "page" and "jwxk.jnu.edu.cn" in (t.get("url") or "") and t.get("webSocketDebuggerUrl"):
-                asyncio.run(_cdp_reload_target(t["webSocketDebuggerUrl"]))
+                asyncio.run(_cdp_reload_target(_fix_ws_url(t["webSocketDebuggerUrl"], base)))
                 return True
     except Exception:
         pass
