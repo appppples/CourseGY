@@ -429,17 +429,40 @@ async def watch_and_fast_assist_cdp(
         const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
 
         if (href.includes('icas.jnu.edu.cn') || href.includes('/cas/login')) {{
-            const neInput = document.querySelector('input[name="NECaptchaValidate"], #code');
-            const neVal = (neInput && neInput.value || '').trim();
-            const yidunSuccess = !!document.querySelector('.yidun--success, .yidun_tips__text')?.innerText?.includes('成功');
-            const bodyTxt = document.body ? (document.body.innerText || '') : '';
-            const captchaShowing = /向右拖动滑块|填充拼图|请完成安全验证|滑动验证/.test(bodyTxt) && !yidunSuccess && !neVal;
+            // 注意：页面前面有一个旧版隐藏 #code 同名 input，必须检查所有 input[name="NECaptchaValidate"]！
+            const neInputs = [...document.querySelectorAll('input[name="NECaptchaValidate"]')];
+            const neVal = neInputs.some(el => (el.value || '').trim().length > 0);
+            const yidunSuccess = !!document.querySelector('.yidun--success') ||
+                [...document.querySelectorAll('.yidun_tips__text')].some(el => (el.innerText || '').includes('成功'));
             const pwd = document.querySelector('input[type=password]');
             const hasPwd = !!(pwd && pwd.value);
             const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
             const hasLoginBtn = !!(loginBtn && visible(loginBtn));
+            // 同步挂一个页内极速监听器，一旦网易易盾回调写入任意 NECaptchaValidate 或加上 .yidun--success，0~20ms 内直接触发点击
+            if (!window.__jnuFastClickHook && hasLoginBtn) {{
+                window.__jnuFastClickHook = true;
+                let fired = false;
+                const tryNow = () => {{
+                    if (fired) return;
+                    const ok = [...document.querySelectorAll('input[name="NECaptchaValidate"]')].some(el => (el.value || '').trim().length > 0)
+                        || !!document.querySelector('.yidun--success');
+                    if (ok) {{
+                        const btn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
+                        if (btn && visible(btn)) {{
+                            fired = true;
+                            btn.click();
+                        }}
+                    }}
+                }};
+                const obs = new MutationObserver(tryNow);
+                obs.observe(document.body, {{subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'value']}});
+                const iv = setInterval(() => {{
+                    if (fired || !location.href.includes('cas/login')) {{ clearInterval(iv); obs.disconnect(); return; }}
+                    tryNow();
+                }}, 20);
+            }}
             return JSON.stringify({{
-                page: 'cas', href, neVal: !!neVal, yidunSuccess, captchaShowing, hasPwd, hasLoginBtn
+                page: 'cas', href, neVal, yidunSuccess, hasPwd, hasLoginBtn
             }});
         }}
 
@@ -575,7 +598,7 @@ async def watch_and_fast_assist_cdp(
                         if not st.get("hasPwd"):
                             tip = "请确认密码已填充并手动划完滑块，划完后将自动秒点登录并进选课！"
                         await emit("waiting_captcha", tip)
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.03)
                 continue
 
             if page_kind == "jwxk_home":
@@ -592,7 +615,7 @@ async def watch_and_fast_assist_cdp(
                         clicked_start_at = now
                         last_stage = "clicked_start"
                         await emit("clicked_start", "已秒点「开始选课」，正在跳转抓 Token...")
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.03)
                 continue
 
             if page_kind == "course" and st.get("hasToken"):
