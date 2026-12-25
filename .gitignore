@@ -1,0 +1,29 @@
+# 个人认证凭据、日志与本地课表数据（含隐私，严禁提交）
+curl_input.txt
+courses_catalog.json
+selectable_courses.txt
+workbench_state.json
+snatch.log
+*.log
+*.tmp
+
+# 独立浏览器配置目录（含 Cookie / Session）
+.browser_profile/
+.ui_app_profile/
+
+# 本地工具与 IDE 配置（含本地路径或 Token）
+.mcp.json
+.idea/
+.reasonix/
+.vscode/
+
+# 含个人姓名的临时概念图与根目录验收截图
+gui_mockup*.png
+review-*.png
+
+# Python / Node 缓存
+__pycache__/
+*.py[cod]
+node_modules/
+.DS_Store
+Thumbs.db

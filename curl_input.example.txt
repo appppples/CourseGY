@@ -1,0 +1,9 @@
+curl 'https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/elective/programCourse.do' \
+  -H 'accept: application/json, text/javascript, */*; q=0.01' \
+  -H 'content-type: application/x-www-form-urlencoded; charset=UTF-8' \
+  -b 'JSESSIONID=YOUR_JSESSIONID; CASTGC=YOUR_CASTGC; route=YOUR_ROUTE' \
+  -H 'origin: https://jwxk.jnu.edu.cn' \
+  -H 'referer: https://jwxk.jnu.edu.cn/xsxkapp/sys/xsxkapp/*default/grablessons.do?token=YOUR_TOKEN' \
+  -H 'token: YOUR_TOKEN' \
+  -H 'x-requested-with: XMLHttpRequest' \
+  --data-raw 'querySetting=%7B%22data%22%3A%7B%22studentCode%22%3A%22YOUR_STUDENT_ID%22%2C%22campus%22%3A%222%22%2C%22electiveBatchCode%22%3A%22YOUR_BATCH_CODE%22%2C%22isMajor%22%3A%221%22%2C%22teachingClassType%22%3A%22FANKC%22%7D%2C%22pageSize%22%3A%2210%22%2C%22pageNumber%22%3A%220%22%7D'

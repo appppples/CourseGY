@@ -1,0 +1,99 @@
+const {chromium}=require('playwright')
+const assert=require('node:assert/strict')
+const fs=require('node:fs')
+const base=process.argv[2]||'http://127.0.0.1:8765/'
+async function test(){
+  const browser=await chromium.launch({channel:'msedge',headless:true})
+  try{
+    const page=await browser.newPage({viewport:{width:1440,height:900}})
+    page.setDefaultTimeout(4500)
+    const errors=[]
+    page.on('pageerror',e=>errors.push(e.message))
+    page.on('console',msg=>{if(msg.type()==='error')errors.push(msg.text())})
+    let state=null
+    await page.route('**/*',async route=>{
+      const req=route.request()
+      if(!req.url().startsWith(base)){errors.push(req.url());return route.abort()}
+      if(req.url()===base+'api/state'){
+        if(req.method()==='PUT')state=req.postDataJSON()
+        return route.fulfill({contentType:'application/json',body:JSON.stringify(state)})
+      }
+      await route.continue()
+    })
+    const click=(action,id)=>page.locator(`[data-act="${action}"]${id==null?'':`[data-id="${id}"]`}`).first().click()
+    const snap=async name=>{
+      await page.mouse.move(1,1)
+      await page.screenshot({path:`review-${name}.png`})
+      const report=await page.evaluate(()=>({
+        overflow:[...document.querySelectorAll('header,main,.center,.panel,.tabs,.planner,.result,.smart,.tiles,dialog[open],.row,.split,.groupName,.schedule')].filter(x=>x.scrollWidth>x.clientWidth+2).map(x=>x.className||x.tagName),
+        icons:document.querySelectorAll('nav svg').length,
+        lessons:document.querySelectorAll('.lesson').length
+      }))
+      console.log(name,report)
+      if(report.overflow.length||report.icons!==4)errors.push(name+JSON.stringify(report))
+    }
+    await page.goto(base)
+    console.log((await page.locator('body').innerText()).slice(0,200),errors)
+    await page.waitForSelector('.lesson')
+    await snap('planner')
+    await page.locator('article').nth(1).hover()
+    await page.waitForSelector('.ghost')
+    await click('smart')
+    await page.waitForSelector('.result')
+    await snap('smart')
+    assert.ok(await page.locator('.smart>section').evaluate(el=>el.scrollHeight<=el.clientHeight+1),'smart preferences overflow')
+    await click('lock','12')
+    await click('lock','12')
+    await click('previewSmart','0')
+    await click('returnSmart')
+    await click('close')
+    await click('command')
+    await click('dry')
+    await page.waitForFunction(()=>document.querySelector('.log')?.innerText.includes('彩排结束'),null,{timeout:10000})
+    await snap('command')
+    await click('nav',2)
+    for(let i=0;i<4;i++){
+      await click('addWatch')
+      await click('radar',String([2627200750,2627201051,2627201730,2627208614][i]))
+    }
+    await click('watch')
+    await snap('radar')
+    await click('watch')
+    await click('nav',3)
+    await snap('settings')
+    await click('periods')
+    await click('savePeriods')
+    await page.locator('[data-bind=monday]').fill('2027-03-01')
+    const icsDownload=page.waitForEvent('download')
+    await click('ics')
+    const ics=await icsDownload
+    assert.ok(fs.readFileSync(await ics.path(),'utf8').includes('BEGIN:VEVENT'))
+    const dl=page.waitForEvent('download')
+    await click('png')
+    const file=await dl
+    assert.ok(fs.statSync(await file.path()).size>10000)
+    await click('set','theme:1')
+    await click('set','density:1')
+    await page.setViewportSize({width:1280,height:720})
+    await click('nav',0)
+    await snap('dark')
+    await click('plans')
+    await click('copy')
+    await page.waitForFunction(()=>document.querySelector('select[data-bind=active]').options.length===2)
+    await page.reload()
+    await page.waitForSelector('.lesson')
+    assert.equal(await page.locator('select[data-bind=active]').inputValue(),'1')
+    await click('cell','0-1')
+    assert.ok(await page.locator('[data-act=clearCell]').isVisible())
+    await click('clearCell')
+    await click('tab',0)
+    await page.locator('article .course').first().click()
+    await page.locator('textarea').fill('本地备注示例')
+    await click('star')
+    await click('close')
+    assert.equal(state.stars.length,1)
+    assert.equal(Object.values(state.notes)[0],'本地备注示例')
+    assert.deepEqual(errors,[])
+  }finally{await browser.close()}
+}
+test().catch(e=>{console.error(e);process.exitCode=1})
