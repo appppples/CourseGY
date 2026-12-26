@@ -76,6 +76,34 @@ class WorkbenchTests(AioHTTPTestCase):
             res = await (await self.client.post("/api/diagnostics", json={}, headers=headers)).json()
             self.assertTrue(res["all_ok"])
 
+    async def test_saved_login_credentials_routes(self):
+        origin = str(self.client.make_url("/")).rstrip("/")
+        headers = {"Origin": origin}
+        with patch.object(
+            wb.credential_store,
+            "credential_status",
+            return_value={"configured": True, "username": "student"},
+        ):
+            res = await (await self.client.get("/api/auth/credentials")).json()
+            self.assertEqual(res, {"configured": True, "username": "student"})
+            self.assertNotIn("password", res)
+
+        with patch.object(wb.credential_store, "save_login_credentials") as save:
+            response = await self.client.post(
+                "/api/auth/credentials",
+                json={"username": "student", "password": "secret"},
+                headers=headers,
+            )
+            self.assertEqual(response.status, 200)
+            save.assert_called_once_with("student", "secret")
+
+        with patch.object(wb.credential_store, "delete_login_credentials") as delete:
+            response = await self.client.post(
+                "/api/auth/credentials/delete", json={}, headers=headers
+            )
+            self.assertEqual(response.status, 200)
+            delete.assert_called_once_with()
+
     async def test_launch(self):
         with wb.bind(0) as first:
             first.listen()

@@ -402,14 +402,16 @@ def assist_cdp_login(port: int = DEFAULT_CDP_PORT, preferred_keyword: str = "专
 async def watch_and_fast_assist_cdp(
     port: int = DEFAULT_CDP_PORT,
     preferred_keyword: str = "专业课选课轮次",
+    login_credentials: Optional[Tuple[str, str]] = None,
     timeout_sec: float = 180.0,
     on_event=None,
 ) -> Dict[str, Any]:
     """
     毫秒级（60ms 轮询，复用持久 CDP WebSocket）登录后接力器：
     - 绝不触碰/识别/绕过滑块验证码！
-    - 在 CAS 登录页被动监听网易易盾 NECaptchaValidate 值或验证成功状态：
-      一旦你手动划完滑块，60ms 内立即自动点击「立即登录」；
+    - 若提供了本机保存的账号密码，在 CAS 登录页自动填入；
+    - 被动监听网易易盾 NECaptchaValidate 值或验证成功状态，有凭据时才自动点击登录；
+      未保存账号密码时保持手动登录，避免提交空表单；
     - 跳到 jwxk.jnu.edu.cn 后，60ms 内秒选「专业课选课轮次」→ 点「确认」→ 点「开始选课」；
     - 进入 grablessons.do?token=... 后立即提取 Cookie(含HttpOnly) 与 Token 返回！
     """
@@ -424,45 +426,51 @@ async def watch_and_fast_assist_cdp(
             except Exception:
                 pass
 
+    saved_username = json.dumps(login_credentials[0] if login_credentials else "", ensure_ascii=False)
+    saved_password = json.dumps(login_credentials[1] if login_credentials else "", ensure_ascii=False)
     probe_js = f"""(() => {{
         const href = location.href || '';
         const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
 
         if (href.includes('icas.jnu.edu.cn') || href.includes('/cas/login')) {{
-            // 注意：页面前面有一个旧版隐藏 #code 同名 input，必须检查所有 input[name="NECaptchaValidate"]！
+            const savedUsername = {saved_username};
+            const savedPassword = {saved_password};
+            const userSelectors = [
+                '#username', '#userName', '#usercode', '#userCode', '#loginName', '#loginId',
+                '#account', 'input[name="username"]', 'input[name="userName"]',
+                'input[name="j_username"]', 'input[name="usercode"]',
+                'input[name="loginName"]', 'input[name="account"]',
+                'input[autocomplete="username"]', 'input[type="text"]',
+                'input[type="email"]', 'input[type="tel"]'
+            ];
+            const accountInput = userSelectors
+                .flatMap(selector => [...document.querySelectorAll(selector)])
+                .find(el => visible(el) && !el.disabled && el.type !== 'hidden');
+            const passwordInput = [...document.querySelectorAll('input[type="password"]')]
+                .find(el => visible(el) && !el.disabled);
+            const setValue = (el, value) => {{
+                if (!el || !value || el.value) return;
+                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(el, value);
+                else el.value = value;
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                el.dispatchEvent(new Event('change', {{bubbles: true}}));
+            }};
+            setValue(accountInput, savedUsername);
+            setValue(passwordInput, savedPassword);
+
+            // 兼容验证码组件创建的多个同名隐藏输入框。
             const neInputs = [...document.querySelectorAll('input[name="NECaptchaValidate"]')];
             const neVal = neInputs.some(el => (el.value || '').trim().length > 0);
             const yidunSuccess = !!document.querySelector('.yidun--success') ||
                 [...document.querySelectorAll('.yidun_tips__text')].some(el => (el.innerText || '').includes('成功'));
-            const pwd = document.querySelector('input[type=password]');
-            const hasPwd = !!(pwd && pwd.value);
             const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
             const hasLoginBtn = !!(loginBtn && visible(loginBtn));
-            // 同步挂一个页内极速监听器，一旦网易易盾回调写入任意 NECaptchaValidate 或加上 .yidun--success，0~20ms 内直接触发点击
-            if (!window.__jnuFastClickHook && hasLoginBtn) {{
-                window.__jnuFastClickHook = true;
-                let fired = false;
-                const tryNow = () => {{
-                    if (fired) return;
-                    const ok = [...document.querySelectorAll('input[name="NECaptchaValidate"]')].some(el => (el.value || '').trim().length > 0)
-                        || !!document.querySelector('.yidun--success');
-                    if (ok) {{
-                        const btn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
-                        if (btn && visible(btn)) {{
-                            fired = true;
-                            btn.click();
-                        }}
-                    }}
-                }};
-                const obs = new MutationObserver(tryNow);
-                obs.observe(document.body, {{subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'value']}});
-                const iv = setInterval(() => {{
-                    if (fired || !location.href.includes('cas/login')) {{ clearInterval(iv); obs.disconnect(); return; }}
-                    tryNow();
-                }}, 20);
-            }}
             return JSON.stringify({{
-                page: 'cas', href, neVal, yidunSuccess, hasPwd, hasLoginBtn
+                page: 'cas', href, neVal, yidunSuccess,
+                hasAccount: !!(accountInput && accountInput.value),
+                hasPwd: !!(passwordInput && passwordInput.value),
+                hasLoginBtn
             }});
         }}
 
@@ -494,6 +502,19 @@ async def watch_and_fast_assist_cdp(
 
     click_login_js = """(() => {
         const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const accountSelectors = [
+            '#username', '#userName', '#usercode', '#userCode', '#loginName', '#loginId',
+            '#account', 'input[name="username"]', 'input[name="userName"]',
+            'input[name="j_username"]', 'input[name="usercode"]',
+            'input[name="loginName"]', 'input[name="account"]',
+            'input[autocomplete="username"]', 'input[type="text"]',
+            'input[type="email"]', 'input[type="tel"]'
+        ];
+        const accountInput = accountSelectors.flatMap(s => [...document.querySelectorAll(s)])
+            .find(el => visible(el) && !el.disabled && el.type !== 'hidden');
+        const passwordInput = [...document.querySelectorAll('input[type="password"]')]
+            .find(el => visible(el) && !el.disabled);
+        if (!accountInput?.value || !passwordInput?.value) return false;
         const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
         if (loginBtn && visible(loginBtn)) { loginBtn.click(); return true; }
         return false;
@@ -524,7 +545,7 @@ async def watch_and_fast_assist_cdp(
 
     deadline = time.monotonic() + timeout_sec
     last_stage = ""
-    clicked_login_at = 0.0
+    login_submitted = False
     clicked_batch_at = 0.0
     clicked_start_at = 0.0
     ws = None
@@ -582,21 +603,29 @@ async def watch_and_fast_assist_cdp(
             page_kind = st.get("page")
 
             if page_kind == "cas":
-                now = time.monotonic()
-                if st.get("neVal") or st.get("yidunSuccess"):
-                    # 检测到你刚手动划完滑块！立刻秒点「立即登录」
-                    if st.get("hasLoginBtn") and (now - clicked_login_at > 1.2):
+                captcha_passed = st.get("neVal") or st.get("yidunSuccess")
+                if captcha_passed:
+                    # 只有明确配置了凭据时才自动提交，且探针需确认账号和密码均已填入。
+                    if (
+                        login_credentials
+                        and st.get("hasAccount")
+                        and st.get("hasPwd")
+                        and st.get("hasLoginBtn")
+                        and not login_submitted
+                    ):
                         clicked = await eval_on_ws(ws, click_login_js)
                         if clicked:
-                            clicked_login_at = now
+                            login_submitted = True
                             last_stage = "clicked_login"
-                            await emit("clicked_login", "检测到滑块已通过，已秒点「立即登录」跳转中...")
+                            await emit("clicked_login", "账号密码已填妥且滑块通过，正在提交登录...")
                 else:
+                    login_submitted = False
                     if last_stage != "waiting_captcha":
                         last_stage = "waiting_captcha"
-                        tip = "检测到登录页滑块，等你手动划完后将 60ms 内自动秒点登录并进选课！"
-                        if not st.get("hasPwd"):
-                            tip = "请确认密码已填充并手动划完滑块，划完后将自动秒点登录并进选课！"
+                        if login_credentials:
+                            tip = "账号密码已自动填入，请手动完成滑块；验证通过后将自动登录并进入选课。"
+                        else:
+                            tip = "请手动填写账号密码并登录，工作台会自动检测登录状态并接力进入选课。"
                         await emit("waiting_captcha", tip)
                 await asyncio.sleep(0.03)
                 continue

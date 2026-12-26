@@ -346,7 +346,7 @@ export function radar({s,by,watch,auth}) {
     </div></div>`
 }
 
-export function settings({s,data,offset,all,auth}) {
+export function settings({s,data,offset,all,auth,loginCredential}) {
   const a=auth||{}
   const labels=['浏览器与 CDP 自动认证','抢课引擎与时序微调','安全护栏与批次规则','外观与数据导出']
   const icons=['panel-top','zap','shield-check','palette']
@@ -361,6 +361,13 @@ export function settings({s,data,offset,all,auth}) {
       <label>认证状态 ${chip(authSummary,a.connected?0:a.cdp_open?1:4)}</label>
       <label>CDP 调试端口<input type="number" data-bind="cdpPort" min="1024" max="65535" value="${+(s.cdpPort||9222)}"></label>
       <label>桌面浏览器 ${select('browser',data.browsers.map(x=>[x,x]),s.browser)}</label>
+      <label>教务账号<input id="loginUsername" type="text" autocomplete="username" value="${e(loginCredential?.username||'')}" placeholder="输入学号或统一认证账号"></label>
+      <label>教务密码<input id="loginPassword" type="password" autocomplete="current-password" value="" placeholder="输入密码以保存或更新"></label>
+      <div class="flow">
+        ${btn('saveLoginCredentials','保存账号密码','','primary')}
+        ${loginCredential?.configured?btn('clearLoginCredentials','删除已保存账号','','tone4'):''}
+      </div>
+      <small>${loginCredential?.configured?'账号密码已保存在当前 Windows 用户的凭据管理器中。':'密码将保存在当前 Windows 用户的凭据管理器中，不写入项目文件。'}</small>
       <small>本地目录 ${all.length} 个教学班 · 最近扫描 ${e(data.updated)} · ${e(data.campus)}</small>
       <div class="flow">
         ${btn('launchCdp',icon('globe')+'唤起调试浏览器','','primary')}

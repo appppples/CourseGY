@@ -10,6 +10,7 @@ const watch={on:false,count:0,updated:''}
 const newRun=()=>({active:false,live:false,armed:false,log:[],steps:{}})
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
 let auth={connected:false,source:'none',cdp_open:false,clock_synced:false,server_offset_ms:0,rtt_ms:null}
+let loginCredential={configured:false,username:''}
 let diag=null
 let previewId=null, previewTimer=null, cdpWatchTimer=null
 
@@ -19,7 +20,7 @@ const primary=()=>plan().groups.map(g=>by[g[0]]).filter(c=>c && !fixed().some(x=
 const list=()=>[...fixed(),...primary()]
 const batch=()=>data.batches.find(b=>b.code===s.batch)||data.batches[0]
 const online=()=>ws?.readyState===1
-const context=()=>({s,data,all,by,page,ui,list:list(),plan:plan(),run,online:online(),offset,batch:batch(),watch,auth,diag})
+const context=()=>({s,data,all,by,page,ui,list:list(),plan:plan(),run,online:online(),offset,batch:batch(),watch,auth,diag,loginCredential})
 const toggle=(a,k)=>a.includes(k)?a.filter(x=>x!==k):[...a,k]
 const icons=()=>window.lucide?.createIcons()
 const effectiveOffsetMs=()=>auth?.clock_synced?(offset+(auth.server_offset_ms||0)):offset
@@ -701,6 +702,18 @@ document.addEventListener('click',async ev=>{
         notify(res.message||'已开启极速接力监听')
         return
       }
+      case 'saveLoginCredentials':{
+        const username=$('#loginUsername')?.value.trim()||''
+        const password=$('#loginPassword')?.value||''
+        loginCredential=await postApi('auth/credentials',{username,password})
+        render()
+        return notify('账号密码已保存到 Windows 凭据管理器')
+      }
+      case 'clearLoginCredentials':{
+        loginCredential=await postApi('auth/credentials/delete',{})
+        render()
+        return notify('已从 Windows 凭据管理器删除保存的账号密码')
+      }
       case 'refreshCdp':dialog.close();return await refreshAuth('cdp',false)
       case 'reloadCdp':dialog.close();return await refreshAuth('cdp',true)
       case 'openCurl':return openCurlModal()
@@ -914,7 +927,13 @@ dialog.addEventListener('close',()=>{document.body.append($('#toast'));if(!page)
 const dark=matchMedia('(prefers-color-scheme: dark)')
 dark.onchange=()=>render()
 async function init() {
-  const [catalog,stored]=await Promise.all([api('catalog'),api('state'),sync()])
+  const [catalog,stored,_clock,savedLogin]=await Promise.all([
+    api('catalog'),
+    api('state'),
+    sync(),
+    api('auth/credentials').catch(()=>({configured:false,username:''}))
+  ])
+  loginCredential=savedLogin
   data=catalog
   watch.updated=data.updated
   s={...initial(),...stored}
