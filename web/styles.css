@@ -273,9 +273,10 @@ progress{width:135px;height:15px}
 .settings{display:flex;justify-content:center;align-items:stretch}
 .tiles{width:100%;max-width:1240px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-content:start}
 .tiles .panel{justify-content:space-between;min-height:min-content;gap:16px}
-.timingGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.timingGrid label{background:var(--soft);padding:8px 10px;border-radius:12px;font-size:13px}
-.timingGrid input{width:76px;padding:4px 8px;text-align:right}
+.timingGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.timingGrid label{background:var(--soft);padding:7px 10px;border-radius:12px;font-size:12.5px}
+.timingGrid input{width:70px;padding:4px 7px;text-align:right}
+.presetRow{padding:4px 0}
 .diagBox{background:var(--soft);border-radius:16px;padding:10px 14px;font-size:13px}
 .diagBox summary{justify-content:flex-start;padding:4px 0;font-weight:650}
 .diagGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px}

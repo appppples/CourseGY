@@ -282,7 +282,9 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
   const clockLabel=a.clock_synced
     ? `服务器偏差 ${(a.server_offset_ms/1000).toFixed(3)}s · RTT ${a.rtt_ms??'-'}ms`
     : `未对时 · 本地偏差 ${offset} ms（建议点校准时间）`
-  const modeTag=run.active?(run.live?chip('实操运行中 · LIVE',4):chip('Dry-Run 彩排中',1)):chip('实操 & 彩排双模就绪',0)
+  const modeTag=run.active?(run.live?chip(run.wave===2?'实操 Wave 2 总对账':'实操运行中 · LIVE',4):chip('Dry-Run 彩排中',1)):chip('实操 & 彩排双模就绪',0)
+  const winTxt=+(s.windowSize??3)===0?'全量':String(+(s.windowSize??3))
+  const engChip=`窗口 ${winTxt} × 对冲 ${+(s.hedgeCount??1)} · ${s.strictVerify?'严格校验':'两波流'}`
   return `<div class="page stack pageEnter"><section class="panel stack countdown">
     <div class="row">
       <h3>${beginStr?`距 ${e(beginStr)} 开抢`:'暂无预设开抢时间'} · ${a.clock_synced?'已对齐教务服务器时间':'本机时间（未对时）'}</h3>
@@ -307,6 +309,9 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
     <div class="flow">
       ${chip(a.connected?`${a.source.toUpperCase()} 认证存活 · ${a.student_name}`:'未认证 · 请先抓Token/导cURL',a.connected?0:4)}
       ${chip(clockLabel,a.clock_synced?0:1)}
+      ${btn('nav',icon('sliders-horizontal')+engChip,'3','tiny tone2','点击前往设置调整并发窗口 / 对冲 / 5xx 参数')}
+      ${run.overloadCount?chip(`5xx/超时重打 ${run.overloadCount} 次`,1):''}
+      ${run.rateLimitCount?chip(`429 限流 ${run.rateLimitCount} 次`,4):''}
       ${chip(`${problems.length} 项待核 · ${sum(list)}/22 学分`,problems.length?4:0)}
       ${chip('安全护栏：严禁自动退课',2)}
       ${check('defer','通选预选延后至专业课正选后',s.defer)}
@@ -320,7 +325,7 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
       if(!c)return ''
       const isSkipped=!step && s.fixed.some(fid=>by[fid]?.key===c.key)
       const stText=step?`P${step.rank} ${step.phase}`:(isSkipped?'已选跳过':'排队待命')
-      const stTone=!step?(isSkipped?0:2):(step.phase?.includes('成功')||step.phase==='模拟确认')?0:(step.phase?.includes('未中')||step.phase?.includes('满员')||step.phase?.includes('失败')||step.phase?.includes('未开放'))?4:1
+      const stTone=!step?(isSkipped?0:2):(step.phase?.includes('成功')||step.phase==='模拟确认')?0:(step.phase?.includes('未中')||step.phase?.includes('满员')||step.phase?.includes('失败')||step.phase?.includes('未开放')||step.phase?.includes('未落袋')||step.phase?.includes('429'))?4:(step.phase?.includes('已入队'))?2:1
       return `<tr><td>${i+1}</td><td>${e(c.name)}<small>${e(c.teacher)}${c.batch_type==='01'?` · 志愿 ${s.wishes[c.id]||1}`:''}</small></td>
       <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(stText,stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
     }).join('')}</tbody></table></section>
@@ -384,13 +389,29 @@ export function settings({s,data,offset,all,auth}) {
       </div>
     </section>
     <section class="panel stack">${head(1)}
-      <label>教务服务器偏差 ${chip(a.clock_synced?`${(a.server_offset_ms/1000).toFixed(3)}s (RTT ${a.rtt_ms??'-'}ms)`:`未对时 (${offset}ms)`,a.clock_synced?0:2)}${btn('syncTime','校准时间','','tone3')}${btn('runDiag','网络全面自检','','tone0')}</label>
-      <div class="timingGrid">
-        <label>提前探路(s)<input type="number" step="0.05" min="0" max="3" data-bind="preFireSec" value="${+(s.preFireSec??0.4)}"></label>
-        <label>未开闸间隔(ms)<input type="number" min="50" max="1000" data-bind="preProbeMs" value="${+(s.preProbeMs??120)}"></label>
-        <label>队列轮询(ms)<input type="number" min="30" max="500" data-bind="pollMs" value="${+(s.pollMs??60)}"></label>
-        <label>请求超时(s)<input type="number" step="0.5" min="2" max="20" data-bind="timeoutSec" value="${+(s.timeoutSec??6)}"></label>
+      <label>教务服务器偏差 ${chip(a.clock_synced?`${(a.server_offset_ms/1000).toFixed(3)}s (RTT ${a.rtt_ms??'-'}ms)`:`未对时`,a.clock_synced?0:1)}${btn('syncTime','校准时间','','tone3')}${btn('runDiag','网络全面自检','','tone0')}</label>
+      <div class="flow presetRow">
+        <small style="margin-right:4px">并发预设</small>
+        ${btn('preset','顺序冲刺 1×2','seq',+(s.windowSize??3)===1&&+(s.hedgeCount??1)===2?'tiny selected':'tiny tone5','windowSize=1, hedgeCount=2')}
+        ${btn('preset','滚动窗口 3×1 (推荐)','rolling',+(s.windowSize??3)===3&&+(s.hedgeCount??1)===1?'tiny selected':'tiny tone5','windowSize=3, hedgeCount=1')}
+        ${btn('preset','全量并发 ALL×1','burst',+(s.windowSize??3)===0&&+(s.hedgeCount??1)===1?'tiny selected':'tiny tone5','windowSize=0(全量), hedgeCount=1')}
       </div>
+      <div class="timingGrid">
+        <label title="同时推进的课程窗口大小；0 表示全量并发">窗口 windowSize(0=全量)<input type="number" min="0" max="100" data-bind="windowSize" value="${+(s.windowSize??3)}"></label>
+        <label title="每门课同时错峰发送的对冲包数 (1~4)">单课对冲 hedgeCount<input type="number" min="1" max="4" data-bind="hedgeCount" value="${+(s.hedgeCount??1)}"></label>
+        <label title="全局同时在途请求上限，防止触发云防护 429">总在途上限 maxInflight<input type="number" min="1" max="32" data-bind="maxInflight" value="${+(s.maxInflight??8)}"></label>
+        <label title="并发/对冲请求错峰间隔">错峰间隔 staggerMs<input type="number" min="0" max="500" data-bind="staggerMs" value="${+(s.staggerMs??50)}"></label>
+        <label title="最大有效业务重试轮数；0=不限；5xx/超时绝不扣轮数">有效轮数 maxRounds(0=不限)<input type="number" min="0" max="9999" data-bind="maxRounds" value="${+(s.maxRounds??60)}"></label>
+        <label title="单次 volunteer.do 超时，建议 2.5s 快速止损">请求超时 timeoutSec(s)<input type="number" step="0.5" min="0.5" max="15" data-bind="timeoutSec" value="${+(s.timeoutSec??2.5)}"></label>
+        <label title="遇 5xx/超时/繁忙时的重试基准间隔（自动 ±33% 抖动）">抖动重试 retryMs<input type="number" min="30" max="2000" data-bind="retryMs" value="${+(s.retryMs??150)}"></label>
+        <label title="倒计时待命与后台守护保活周期">保活间隔 keepAliveSec(s)<input type="number" min="15" max="180" data-bind="keepAliveSec" value="${+(s.keepAliveSec??45)}"></label>
+        <label>提前探路 preFireSec(s)<input type="number" step="0.05" min="0" max="3" data-bind="preFireSec" value="${+(s.preFireSec??0.4)}"></label>
+        <label>未开闸间隔 preProbeMs<input type="number" min="50" max="1000" data-bind="preProbeMs" value="${+(s.preProbeMs??120)}"></label>
+        <label>队列轮询 pollMs<input type="number" min="30" max="500" data-bind="pollMs" value="${+(s.pollMs??60)}"></label>
+        <label>队列超时 pollTimeoutSec(s)<input type="number" step="1" min="1" max="30" data-bind="pollTimeoutSec" value="${+(s.pollTimeoutSec??8)}"></label>
+      </div>
+      ${check('strictVerify','逐门严格校验 studentstatus.do（关闭则走两波流：P1 入队直推 + Wave 2 courseResult.do 总对账）',Boolean(s.strictVerify))}
+      <small>源站 5xx/超时铁律：先拦 HTTP≥500 不误判掉线 · 不扣 maxRounds · 连续 3 次 5xx 自动 Connection: close 换连接 · 仅 429 暂停 1s</small>
       <div class="row">
         <label class="grow">第一周周一<input type="date" data-bind="monday" value="${e(s.monday)}"></label>
         ${btn('periods',s.periods?'自定义节次 · 编辑':'核对节次时间','','tone2')}

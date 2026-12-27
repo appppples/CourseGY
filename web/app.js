@@ -7,7 +7,7 @@ const $=selector=>document.querySelector(selector), dialog=$('dialog')
 const ui={q:'',tab:0,cell:'',expanded:new Set(),safe:false,open:false,star:false,
   sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null}
 const watch={on:false,count:0,updated:''}
-const newRun=()=>({active:false,live:false,armed:false,log:[],steps:{}})
+const newRun=()=>({active:false,live:false,armed:false,wave:1,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
 let auth={connected:false,source:'none',cdp_open:false,clock_synced:false,server_offset_ms:0,rtt_ms:null}
 let diag=null
@@ -192,7 +192,12 @@ function connect() {
     }
     if(m.type==='step') {
       run.steps[m.group]=m
+      if(m.overload_count!=null) run.overloadCount=m.overload_count
+      if(m.rate_limit_count!=null) run.rateLimitCount=m.rate_limit_count
       run.log.unshift(`${time()}  ${m.cid}  P${m.rank} ${m.phase}${m.detail?' · '+m.detail:''}`)
+    } else if(m.type==='wave') {
+      run.wave=m.wave||2
+      run.log.unshift(`${time()}  >>> 进入 Wave ${run.wave} 总对账（待核验 ${m.tentative||0} 门）`)
     } else if(m.type==='log') {
       run.log.unshift(`${time()}  ${m.text}`)
     } else if(m.type==='verified') {
@@ -204,7 +209,9 @@ function connect() {
       run.log.unshift(`${time()}  官方终验完成：已确认落袋 ${m.class_ids?.length||0} 门`)
     } else {
       run.active=run.armed=false
-      run.log.unshift(`${time()}  `+(m.type==='done'?`${m.live?'实操':'彩排'}结束 · ${m.ms} ms`:m.message||'任务已停止'))
+      if(m.overload_count!=null) run.overloadCount=m.overload_count
+      if(m.rate_limit_count!=null) run.rateLimitCount=m.rate_limit_count
+      run.log.unshift(`${time()}  `+(m.type==='done'?`${m.live?'实操':'彩排'}结束 · ${m.ms} ms${m.overload_count?` · 5xx重打 ${m.overload_count} 次`:''}`:m.message||'任务已停止'))
       if(m.type==='error') notify(m.message||'执行出错')
       // 若捡漏自动秒抢队列中仍有待抢课程，顺序依次提交下一门（绝不丢失同轮多门放余量）
       if(m.type==='done' && autoSnatchQueue.length && watch.on && s.autoSnatch && auth.connected && online()) {
@@ -299,15 +306,18 @@ function askConfirmLive(mode,singleId=null) {
   const clockDesc=auth.clock_synced
     ? `已校准教务时间（偏差 ${(auth.server_offset_ms/1000)>=0?'+':''}${(auth.server_offset_ms/1000).toFixed(3)}s）`
     : '当前未完成教务对时（暂按本机时间，强烈建议先点「校准时间」）'
+  const winTxt=+(s.windowSize??3)===0?'全量':String(+(s.windowSize??3))
+  const waveTxt=s.strictVerify?'逐门严格校验 studentstatus.do':'两波流（P1入队直推 + Wave 2 courseResult.do 总对账补P2）'
   const desc=mode==='liveArm'
-    ? `将按${clockDesc}倒计时至 ${beginTime||'当前批次开抢时间'}，期间每 45s 自动保活，提前 ${s.preFireSec??0.4}s 发起真实 volunteer.do → studentstatus.do 抢课。`
-    : '将立即向教务系统 volunteer.do 发起真实选课请求，并通过 studentstatus.do 确认结果。'
-  window.__pendingLive={mode,groups,beginTime}
+    ? `将按${clockDesc}倒计时至 ${beginTime||'当前批次开抢时间'}，每 ${+(s.keepAliveSec??45)}s 保活，提前 ${s.preFireSec??0.4}s 探路，开闸后以【窗口 ${winTxt} × 对冲 ${+(s.hedgeCount??1)}】+ ${waveTxt} 发起实操。`
+    : `将立即以【窗口 ${winTxt} × 对冲 ${+(s.hedgeCount??1)}】+ ${waveTxt} 向 volunteer.do 发起真实选课请求（超时 ${+(s.timeoutSec??2.5)}s，5xx 不扣有效轮数）。`
+  window.__pendingLive={mode,groups,beginTime,leakMode:mode==='liveSingle'}
   show(titleMap[mode]||'确认实操抢课',`<div class="stack">
     <p>${e(desc)}</p>
     <div class="flow">
       ${chip(`账号：${auth.student_name} (${auth.student_code})`,0)}
       ${chip(`共 ${groups.length} 组课程`,2)}
+      ${chip(`窗口 ${winTxt} × 对冲 ${+(s.hedgeCount??1)} (上限 ${+(s.maxInflight??8)})`,3)}
       ${!auth.clock_synced?chip('未对时 · 建议先校准时间',4):chip(`目标批次：${tb?.name||tb?.code||'默认'}`,0)}
       ${batchTimes.length>1?chip(`队列含 ${batchTimes.length} 个不同开抢批次，将按批次独立探路`,1):''}
       ${badBackups.length?chip(`注意：含 ${badBackups.length} 个存在时间冲突的备选班`,4):''}
@@ -322,7 +332,7 @@ function askConfirmLive(mode,singleId=null) {
   </div>`)
 }
 
-function executeLive({mode,groups,beginTime}) {
+function executeLive({mode,groups,beginTime,leakMode=false}) {
   const modeMap={liveArm:'live_arm',liveNow:'live_now',liveGeneral:'live_general',liveSingle:'live_single'}
   const effBegin=beginTime??targetBatchFor(groups)?.begin_time??''
   run={...newRun(),groups,active:true,live:true,armed:mode==='liveArm'}
@@ -334,12 +344,21 @@ function executeLive({mode,groups,beginTime}) {
     wishes:s.wishes||{},
     options:{
       mode:modeMap[mode]||'live_now',
+      leak_mode:Boolean(leakMode),
       begin_time:effBegin,
+      window_size:+(s.windowSize??3),
+      hedge_count:+(s.hedgeCount??1),
+      max_inflight:+(s.maxInflight??8),
+      stagger_ms:+(s.staggerMs??50),
+      max_rounds:mode==='liveSingle'?4:+(s.maxRounds??60),
+      timeout_sec:+(s.timeoutSec??2.5),
+      retry_ms:+(s.retryMs??150),
+      poll_timeout_sec:+(s.pollTimeoutSec??8),
+      strict_verify:Boolean(s.strictVerify),
       pre_fire_sec:+(s.preFireSec??0.4),
       pre_probe_ms:+(s.preProbeMs??120),
       poll_ms:+(s.pollMs??60),
-      timeout_sec:+(s.timeoutSec??6),
-      keep_alive_sec:45,
+      keep_alive_sec:+(s.keepAliveSec??45),
     },
   }))
   page=1
@@ -395,8 +414,9 @@ function initial() {
   return {version:1,plans:[{name:'参考方案',groups:[...groups.values()].map(a=>a.slice(0,3))}],active:0,
     seed:0,theme:0,density:0,batch:(data.batches?.find(b=>b.type_code==='02')||data.batches?.[0])?.code||'',
     stars:[],banned:[],notes:{},fixed:[],wishes:{},extra:{},history:[],radar:[],interval:4,
-    delay:350,notify:false,sound:true,defer:true,autoSnatch:false,sessionGuard:true,afterLoginBrowser:'minimize',keepAliveSec:40,cdpPort:9222,
-    preFireSec:0.4,preProbeMs:120,pollMs:60,timeoutSec:6,
+    delay:350,notify:false,sound:true,defer:true,autoSnatch:false,sessionGuard:true,afterLoginBrowser:'minimize',keepAliveSec:45,cdpPort:9222,
+    windowSize:3,hedgeCount:1,maxInflight:8,staggerMs:50,maxRounds:60,retryMs:150,pollTimeoutSec:8,strictVerify:false,
+    preFireSec:0.4,preProbeMs:120,pollMs:60,timeoutSec:2.5,
     browser:data.browsers?.[0]||'',monday:''}
 }
 function validate(p) {
@@ -1020,6 +1040,15 @@ document.addEventListener('click',async ev=>{
         break
       }
       case 'set':{const [key,v]=id.split(':');s[key]=+v;break}
+      case 'preset':{
+        const presets={
+          seq:{windowSize:1,hedgeCount:2,maxInflight:4,staggerMs:50},
+          rolling:{windowSize:3,hedgeCount:1,maxInflight:8,staggerMs:40},
+          burst:{windowSize:0,hedgeCount:1,maxInflight:10,staggerMs:30},
+        }
+        if(presets[id]) { Object.assign(s,presets[id]); notify('已套用并发预设：'+id) }
+        break
+      }
       case 'json':{
         const wishes=Object.fromEntries(p.groups.flat().filter(id=>s.wishes[id]).map(id=>[id,s.wishes[id]]))
         return download(p.name+'.json',new Blob([JSON.stringify({...p,wishes},null,2)],{type:'application/json'}))
@@ -1059,8 +1088,8 @@ document.addEventListener('change',async({target:t})=>{
   if(k==='sound'&&v)enableSound()
   if(k.startsWith('wish:'))s.wishes[k.slice(5)]=+v
   else if(k==='delay')s.delay=Math.min(2000,Math.max(50,+v))
-  else if(['active','interval','cdpPort','preProbeMs','pollMs'].includes(k)) s[k]=+v
-  else if(['preFireSec','timeoutSec'].includes(k)) s[k]=parseFloat(v)||0
+  else if(['active','interval','cdpPort','preProbeMs','pollMs','windowSize','hedgeCount','maxInflight','staggerMs','maxRounds','retryMs','keepAliveSec'].includes(k)) s[k]=Math.max(0,parseInt(v,10)||0)
+  else if(['preFireSec','timeoutSec','pollTimeoutSec'].includes(k)) s[k]=Math.max(0,parseFloat(v)||0)
   else s[k]=v
   if(k==='batch')ui.tab=batch().type_code==='01'?1:0
   commit(k==='active')
