@@ -56,7 +56,7 @@ export function prepare(raw) {
     (!!examText && !exams.length && !/无考试|不考试/.test(examText))
   return {...raw,id:String(raw.class_id),key:raw.course_number||name,name,credits:+raw.credit||0,
     type,slots,short,unknown,mask,weekly,locks,exams,examText,
-    tone:sport?4:type==='通选'?1:/实验|网络/.test(name)?3:/毛泽东|职业/.test(name)?2:0}
+    tone:sport?4:type==='通选'?1:type==='全校'?2:raw.teaching_class_type==='TJKC'?3:0}
 }
 export function conflict(a,b) {
   if (a.key===b.key) return '同课'
@@ -105,11 +105,12 @@ export const starred=(c,stars)=>stars.includes(c.key)||stars.includes(c.teacher)
 export const blocked=(c,list)=>c.teacher.split(/[,，、/]/).some(t=>list.includes(t.trim())) || list.includes(c.teacher)
 
 export function solve(courses, options) {
-  const {required=[], fixed=[], sport=false, general=false, locks=0, stars=[], banned=[],
+  const {required=[], fixed=[], sport=false, general=false, onlyOpen=false, locks=0, stars=[], banned=[],
     weights=[90,65,80,50,75], backups=true, limit=3, budget=180000}=options
   const t=performance.now(), top=[], chosen=[...fixed]
   let attempts=0, complete=0
   const pool=courses.filter(c=>!c.unknown && !(c.locks&locks) && !blocked(c,banned) &&
+    (!onlyOpen || !(c.is_full || (+c.capacity>0 && +c.selected>=+c.capacity))) &&
     !fixed.some(f=>conflict(f,c))).sort((a,b)=>Number(starred(b,stars))-Number(starred(a,stars)))
   const slots=unique(required).filter(k=>!fixed.some(c=>c.key===k)).map(k=>pool.filter(c=>c.key===k))
   if (sport) slots.push(pool.filter(c=>c.type==='体育'&&!required.includes(c.key)))

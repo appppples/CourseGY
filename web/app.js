@@ -18,12 +18,27 @@ const plan=()=>s.plans[s.active]
 const fixed=()=>s.fixed.map(i=>by[i]).filter(Boolean)
 const primary=()=>plan().groups.map(g=>g.find(id=>by[id])).filter(Boolean).map(id=>by[id]).filter(c=>!fixed().some(x=>x.key===c.key))
 const list=()=>[...fixed(),...primary()]
-const batch=()=>data?.batches?.find(b=>b.code===s?.batch)||data?.batches?.[0]||{code:'',name:'暂无批次',type_code:'02',begin_time:''}
+const mergedBatches=()=>{
+  const base=data?.batches||[]
+  const live=auth?.batches||[]
+  if(!live.length) return base
+  const map=new Map(base.map(b=>[b.code,{...b}]))
+  for(const lb of live) {
+    if(!lb?.code) continue
+    map.set(lb.code,{...(map.get(lb.code)||{}),...lb})
+  }
+  return [...map.values()]
+}
+const batch=()=>{
+  const bs=mergedBatches()
+  return bs.find(b=>b.code===s?.batch)||bs[0]||{code:'',name:'暂无批次',type_code:'02',begin_time:''}
+}
 const targetBatchFor=groups=>{
+  const bs=mergedBatches()
   const firstCid=groups?.[0]?.find?.(id=>by?.[id])
   const firstCourse=firstCid?by[firstCid]:null
   if(firstCourse?.batch_code) {
-    const matched=data?.batches?.find(b=>b.code===firstCourse.batch_code)
+    const matched=bs.find(b=>b.code===firstCourse.batch_code)
     if(matched) return matched
   }
   if(firstCourse?.batch_begin_time) {
@@ -129,6 +144,7 @@ function tick() {
   if($('#clock')) {
     const tag=auth?.clock_synced?`${(auth.server_offset_ms/1000)>=0?'+':''}${(auth.server_offset_ms/1000).toFixed(2)}s`:`未对时`
     $('#clock').textContent=`${time()} (${tag})`
+    $('#clock').className=`chip ${auth?.clock_synced?'tone0':'tone1'}`
   }
   const tb=targetBatchFor(run.groups||activeQueueGroups())
   const beginStr=tb?.begin_time||''
@@ -223,13 +239,13 @@ function connect() {
           if(alreadyGot) continue
           history(`[自动秒抢] 队列顺延提交：${nextCourse.name} · ${nextCourse.teacher}`)
           save()
-          executeLive({mode:'liveSingle',groups:[[nextCid]]})
+          executeLive({mode:'liveSingle',groups:[[nextCid]],leakMode:true,stayOnPage:true})
           break
         }
       }
     }
     run.log.splice(160)
-    if(page===1)render()
+    if(page===1||page===2)render()
   }
 }
 
@@ -311,7 +327,7 @@ function askConfirmLive(mode,singleId=null) {
   const desc=mode==='liveArm'
     ? `将按${clockDesc}倒计时至 ${beginTime||'当前批次开抢时间'}，每 ${+(s.keepAliveSec??45)}s 保活，提前 ${s.preFireSec??0.4}s 探路，开闸后以【窗口 ${winTxt} × 对冲 ${+(s.hedgeCount??1)}】+ ${waveTxt} 发起实操。`
     : `将立即以【窗口 ${winTxt} × 对冲 ${+(s.hedgeCount??1)}】+ ${waveTxt} 向 volunteer.do 发起真实选课请求（超时 ${+(s.timeoutSec??2.5)}s，5xx 不扣有效轮数）。`
-  window.__pendingLive={mode,groups,beginTime,leakMode:mode==='liveSingle'}
+  window.__pendingLive={mode,groups,beginTime,leakMode:mode==='liveSingle',stayOnPage:mode==='liveSingle'&&page===2}
   show(titleMap[mode]||'确认实操抢课',`<div class="stack">
     <p>${e(desc)}</p>
     <div class="flow">
@@ -332,7 +348,7 @@ function askConfirmLive(mode,singleId=null) {
   </div>`)
 }
 
-function executeLive({mode,groups,beginTime,leakMode=false}) {
+function executeLive({mode,groups,beginTime,leakMode=false,stayOnPage=false}) {
   const modeMap={liveArm:'live_arm',liveNow:'live_now',liveGeneral:'live_general',liveSingle:'live_single'}
   const effBegin=beginTime??targetBatchFor(groups)?.begin_time??''
   run={...newRun(),groups,active:true,live:true,armed:mode==='liveArm'}
@@ -361,7 +377,7 @@ function executeLive({mode,groups,beginTime,leakMode=false}) {
       keep_alive_sec:+(s.keepAliveSec??45),
     },
   }))
-  page=1
+  if(!stayOnPage) page=1
   render()
 }
 
@@ -545,28 +561,30 @@ function show(title,body,wide=false) {
 
 function openConnectionModal() {
   const a=auth||{}
-  show('认证连接与云端同步',`<div class="stack">
+  show('认证连接 (CDP / cURL)',`<div class="stack">
     <div class="flow">
       ${chip(a.connected?`${a.source.toUpperCase()} 已认证 · ${a.student_name} (${a.student_code})`:'当前未认证',a.connected?0:4)}
       ${chip(`CDP :${a.cdp_port||s.cdpPort||9222} ${a.cdp_open?'在线':'未启动'}`,a.cdp_open?0:1)}
       ${a.token_preview?chip('Token '+a.token_preview,2):''}
+      ${a.last_verified_at?chip('最近验证 '+a.last_verified_at,3):''}
+      ${chip(a.clock_synced?`对时 ${(a.server_offset_ms/1000).toFixed(3)}s`:'未对时',a.clock_synced?0:1)}
     </div>
     ${a.error?`<small style="color:var(--red)">${e(a.error)}</small>`:''}
-    <small>推荐方式：点「一键唤起调试浏览器」扫码登录后，工作台会在 2 秒内自动捕获完整 Cookie（含 HttpOnly）与 Token，无需手动复制 cURL。</small>
+    <small>推荐方式：点「一键唤起调试浏览器」过滑块登录后，工作台自动捕获完整 Cookie（含 HttpOnly）与 Token，并自动进目标选课轮次。</small>
     <div class="flow">
       ${btn('launchCdp','一键唤起调试浏览器','','primary')}
-      ${btn('assistLogin','自动点登录 / 进专业课轮次','','tone0')}
-      ${btn('bringFront','置顶调试浏览器','','tone5')}
-      ${a.cdp_open?btn('closeBrowser','关闭调试浏览器','','tone4'):''}
-      ${btn('refreshCdp','立即自动抓 Token','','tone0')}
-      ${btn('reloadCdp','刷新页面续签 Token','','tone1')}
+      ${a.cdp_open?btn('refreshCdp','立即自动抓 Token','','tone0'):btn('openCurl','粘贴 / 刷新 cURL','','tone2')}
+      ${!a.clock_synced?btn('syncTime','校准教务时间','','tone3'):''}
     </div>
-    <hr>
-    <div class="flow">
-      ${btn('openCurl','粘贴 / 刷新 cURL','','tone2')}
-      ${btn('openCloudScan','云端抓取课程','','tone3')}
-      ${btn('runDiag','网络全面自检','','tone0')}
-    </div>
+    <details class="advBox"><summary>高级浏览器操作 / 备用 cURL</summary>
+      <div class="flow" style="margin-top:8px">
+        ${btn('assistLogin','自动点登录 / 进选课轮次','','tone0')}
+        ${btn('bringFront','置顶调试浏览器','','tone5')}
+        ${btn('reloadCdp','刷新页面续签 Token','','tone1')}
+        ${a.cdp_open?btn('closeBrowser','关闭调试浏览器','','tone4'):''}
+        ${btn('openCurl','粘贴 / 刷新 cURL','','tone2')}
+      </div>
+    </details>
   </div>`)
 }
 
@@ -597,24 +615,26 @@ function openCloudScanModal() {
   </div>`)
 }
 
-async function runDiagnostics(openModal=false) {
+function showDiagnosticsModal() {
+  if(!diag?.checks?.length) return notify('尚未执行网络全面自检')
+  show(`网络全面自检 (${diag.checked_at}) · ${diag.all_ok?'全部通过 ✓':'存在提醒项'}`,
+    `<div class="stack">${diagList(diag)}
+      <div class="flow">
+        ${!auth.connected?btn('launchCdp','一键唤起调试浏览器','','primary'):''}
+        ${btn('refreshCdp','重抓 Token','','tone0')}
+        ${btn('runDiag','重新自检','','tone2')}
+      </div></div>`,true)
+}
+
+async function runDiagnostics(openModal=true) {
   notify('正在执行 6 项网络与教务接口全面自检...')
   const res=await postApi('diagnostics',{})
-  diag={...res,open:true}
+  diag={...res,open:false}
   if(res.auth) auth=res.auth
   await sync()
   render()
-  if(openModal || page!==1) {
-    show(`网络全面自检 (${res.checked_at}) · ${res.all_ok?'全部通过 ✓':'存在提醒项'}`,
-      `<div class="stack">${diagList(diag)}
-        <div class="flow">
-          ${!auth.connected?btn('launchCdp','一键唤起调试浏览器','','primary'):''}
-          ${btn('refreshCdp','重抓 Token','','tone0')}
-          ${btn('runDiag','重新自检','','tone2')}
-        </div></div>`,true)
-  } else {
-    notify(res.all_ok?'网络全面自检 6/6 全部绿灯通过！':'自检完成，请查看下方诊断明细')
-  }
+  if(openModal) showDiagnosticsModal()
+  else notify(res.all_ok?'网络全面自检 6/6 全部绿灯通过！':'自检完成，请点击查看明细')
 }
 
 function detail(c) {
@@ -646,7 +666,7 @@ function preview(courses,action) {
 }
 function choose(c,backup) {
   if(fixed().some(x=>x.key===c.key))return notify('该课程已有官方已选标记')
-  const groups=plan().groups, g=groups.find(g=>by[g[0]].key===c.key)
+  const groups=plan().groups, g=groups.find(g=>by[g[0]]?.key===c.key)
   if(!g&&backup)return notify('请先为同一门课设置首选')
   if(!g)groups.push([c.id])
   else if(backup) {
@@ -654,8 +674,14 @@ function choose(c,backup) {
     g.push(c.id)
     ui.expanded.add(c.key)
   } else {
-    if(!g.includes(c.id)&&g.length===3)return notify('请先移除一项备选')
-    g.splice(0,g.length,c.id,...g.filter(id=>id!==c.id))
+    if(g[0]===c.id) {
+      // 再次点击已是 P1 的课程时直接移出（若还有备选则 P2 自动顺延为 P1）
+      g.shift()
+      if(!g.length) groups.splice(groups.indexOf(g),1)
+    } else {
+      if(!g.includes(c.id)&&g.length===3)return notify('请先移除一项备选')
+      g.splice(0,g.length,c.id,...g.filter(id=>id!==c.id))
+    }
   }
   ui.cell=''
   dialog.close()
@@ -666,10 +692,10 @@ function editPlans() {
     <div class="flow">${btn('rename','重命名','','tone0')}${btn('copy','复制','','tone2')}${btn('new','新建空白','','primary')}${btn('delete','删除方案','','tone4')}</div></div>`)
 }
 function editPeriods(values) {
-  show('节次时间 · 北京时间',`<div class="stack">${values.map((v,i)=>{
+  show('节次时间 · 北京时间',`<div class="stack"><div class="bell scroll">${values.map((v,i)=>{
     const [a,b]=v.split('-')
     return `<label>第 ${i+1} 节<div class="grow"></div><input type="time" value="${a}"> 至 <input type="time" value="${b}"></label>`
-  }).join('')}<div class="flow">${btn('defaults','恢复预设','','tone1')}${btn('savePeriods','应用到课表与日历','','primary')}</div></div>`)
+  }).join('')}</div><div class="flow">${btn('defaults','恢复预设','','tone1')}${btn('savePeriods','应用到课表与日历','','primary')}</div></div>`,true)
 }
 function openSmart() {
   if(!options)options={required:primary().map(c=>c.key),weights:[90,65,80,50,75],backups:true,locks:0,...s.preferences}
@@ -783,7 +809,7 @@ async function probeRadarOnce(auto=false) {
           if(c) {
             changed=true
             history(`[自动秒抢] 触发实操提交：${c.name} · ${c.teacher}${autoSnatchQueue.length?`（队列待提交 +${autoSnatchQueue.length}）`:''}`)
-            executeLive({mode:'liveSingle',groups:[[firstCid]]})
+            executeLive({mode:'liveSingle',groups:[[firstCid]],leakMode:true,stayOnPage:true})
           }
         }
       }
@@ -856,7 +882,8 @@ document.addEventListener('click',async ev=>{
       case 'command':return go(1)
       case 'connection':await fetchAuthStatus(true);return openConnectionModal()
       case 'launchCdp':{
-        const res=await postApi('auth/launch-browser',{cdp_port:+(s.cdpPort||9222),preferred_batch:'专业课选课轮次'})
+        const pref=batch()?.name||'专业课选课轮次'
+        const res=await postApi('auth/launch-browser',{cdp_port:+(s.cdpPort||9222),preferred_batch:pref})
         auth=res.auth||auth
         dialog.close()
         render()
@@ -864,7 +891,8 @@ document.addEventListener('click',async ev=>{
         return
       }
       case 'assistLogin':{
-        const res=await postApi('auth/assist-login',{cdp_port:+(s.cdpPort||9222),preferred_batch:'专业课选课轮次'})
+        const pref=batch()?.name||'专业课选课轮次'
+        const res=await postApi('auth/assist-login',{cdp_port:+(s.cdpPort||9222),preferred_batch:pref})
         if(res.auth) auth=res.auth
         dialog.close()
         render()
@@ -922,7 +950,27 @@ document.addEventListener('click',async ev=>{
         }
         return notify(`官方课表同步完成：当前已选 ${res.items.length} 门`)
       }
-      case 'runDiag':dialog.close();return await runDiagnostics(false)
+      case 'runDiag':dialog.close();return await runDiagnostics(true)
+      case 'showDiag':return showDiagnosticsModal()
+      case 'copyLog':{
+        if(!run.log.length) return notify('日志为空')
+        await navigator.clipboard?.writeText(run.log.join('\n'))
+        return notify('已复制实时日志到剪贴板')
+      }
+      case 'clearLog':run.log=[];return render()
+      case 'copyHistory':{
+        if(!s.history.length) return notify('暂无记录')
+        await navigator.clipboard?.writeText(s.history.map(x=>`${x.time}  ${x.text}`).join('\n'))
+        return notify('已复制雷达记录到剪贴板')
+      }
+      case 'clearHistory':s.history=[];break
+      case 'moveUp':case 'moveDown':{
+        const idx=+id, target=act==='moveUp'?idx-1:idx+1
+        if(target<0||target>=p.groups.length) return
+        ;[p.groups[idx],p.groups[target]]=[p.groups[target],p.groups[idx]]
+        commit(true)
+        return
+      }
       case 'syncTime':case 'sync':dialog.close();return await syncServerClock()
       case 'cleanMissing':return cleanMissingIds()
       case 'reload':dialog.close();return await refresh()
@@ -1029,8 +1077,19 @@ document.addEventListener('click',async ev=>{
         if(watch.on){enableSound();poll()}
         history(watch.on?(auth.connected?'开始云端余量雷达巡航 (capacity.do)':'开始本地目录雷达巡航'):'暂停雷达巡航')
         break
-      case 'addWatch':return show('添加蹲守课',`<div class="stack"><input type="search" id="watchSearch" placeholder="搜索课程 / 教师">
+      case 'addWatch':return show('添加蹲守课',`<div class="stack">
+        <div class="row"><input type="search" id="watchSearch" class="grow" placeholder="搜索课程 / 教师 / 班号 (不区分大小写)">${btn('addPlanFull','一键加入本方案已满课','','tiny tone1')}</div>
         <div id="watchList" class="stack scroll">${watchList('')}</div></div>`)
+      case 'addPlanFull':{
+        const fullIds=unique(plan().groups.flat().filter(cid=>{
+          const item=by[cid]
+          return item && (item.is_full || (+item.capacity>0 && +item.selected>=+item.capacity)) && !s.radar.includes(cid)
+        }))
+        if(!fullIds.length) return notify('当前方案中没有未加入雷达的已满课程')
+        s.radar=unique([...s.radar,...fullIds])
+        history(`一键加入本方案已满课程 ${fullIds.length} 门`)
+        break
+      }
       case 'periods':return editPeriods(periods)
       case 'defaults':return editPeriods(defaults)
       case 'savePeriods':{
@@ -1062,8 +1121,13 @@ document.addEventListener('click',async ev=>{
   }catch(error){notify(error.message)}
 })
 function watchList(q) {
-  return all.filter(c=>!s.radar.includes(c.id)&&[c.name,c.teacher,c.time_place,c.id].join(' ').includes(q))
-    .map(c=>btn('radar',`${e(c.name)} · ${e(c.teacher)} ${e(c.short)}`,c.id,'tone0')).join('')||'无匹配课程'
+  const ql=(q||'').trim().toLowerCase()
+  return all.filter(c=>!s.radar.includes(c.id)&&[c.name,c.teacher,c.time_place,c.id,c.key].join(' ').toLowerCase().includes(ql))
+    .map(c=>{
+      const left=Math.max(0,(+c.capacity||0)-(+c.selected||0))
+      const badge=left===0?'[已满]':`[余 ${left}]`
+      return btn('radar',`${e(c.name)} · ${e(c.teacher)} ${e(c.short)} ${badge}`,c.id,left===0?'tone4':'tone0')
+    }).join('')||'无匹配课程'
 }
 document.addEventListener('input',({target:t})=>{
   if(t.id==='query') {
@@ -1080,7 +1144,10 @@ document.addEventListener('change',async({target:t})=>{
   if(k==='sort'){ui.sort=v;return updateLibraryOnly()}
   if(k in ui){ui[k]=v;return render()}
   if(k==='require'){if(v)options.required.push(v);return openSmart()}
-  if(['sport','general','backups'].includes(k)){options[k]=v;rememberPreferences();return compute()}
+  if(['sport','general','backups','onlyOpen'].includes(k)){options[k]=v;rememberPreferences();return compute()}
+  if(k==='autoSnatch'&&v&&!confirm('开启「发现余量自动实操秒抢」后，巡航期间一旦探测到空位会跳过二次确认直接向 volunteer.do 提交选课。确认开启？')){
+    t.checked=false;return
+  }
   if(k==='monday'&&new Date(v+'T00:00:00Z').getUTCDay()!==1){render();return notify('请选择星期一')}
   if(k==='notify'&&v&&(!window.Notification||await Notification.requestPermission()!=='granted')){
     render();return notify('未获得桌面通知权限')

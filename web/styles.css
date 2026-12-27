@@ -83,8 +83,8 @@ nav .active svg{transform:scale(1.08)}
 main{min-width:0;min-height:0;overflow:auto}
 
 /* Planner layout */
-.planner{display:grid;height:100%;min-height:620px;min-width:1080px;
-  grid-template:minmax(0,1fr) 74px/minmax(296px,25%) minmax(0,1fr) minmax(255px,23%);
+.planner{display:grid;height:100%;min-height:600px;min-width:920px;
+  grid-template:minmax(0,1fr) 74px/minmax(280px,26%) minmax(0,1fr) minmax(250px,23%);
   background:var(--soft);border-left:1px solid var(--line)}
 .planner>aside,.center{padding:14px 13px 10px;gap:10px;overflow:hidden}
 .center{border-inline:1px solid var(--line);background:color-mix(in srgb,var(--paper) 45%,var(--soft));position:relative}
@@ -150,7 +150,20 @@ article .chip{font-size:11px;padding:3px 5px;flex:none}
 .group.tone2{background:var(--blue)}
 .group.tone3{background:var(--purple)}
 .group.tone4{background:var(--clay);color:var(--ink)}
+.groupBar{display:flex;align-items:center;gap:2px}
+.orderBtns{display:flex;flex-direction:column;gap:0;flex:none}
+.orderBtns .tool{width:22px;height:20px;padding:2px}
+.orderBtns svg{width:13px;height:13px}
 .groupName{width:100%;padding:11px 2px;gap:8px;cursor:grab}
+.exportMenu{position:relative}
+.exportMenu summary{list-style:none}
+.exportMenu summary::-webkit-details-marker{display:none}
+.exportMenu section{position:absolute;z-index:8;left:0;top:calc(100% + 4px);display:grid;min-width:155px;padding:6px;background:var(--paper);border:1px solid var(--line);box-shadow:0 8px 24px #0002;border-radius:14px;animation:pageIn .16s var(--ease-emph)}
+.exportMenu section button{justify-content:flex-start;font-size:13px;padding:7px 10px}
+.gridSubHint{margin:-4px 0 -2px;font-size:11.5px;color:var(--sub)}
+.advBox{background:var(--soft);border-radius:14px;padding:8px 12px;font-size:13px}
+.advBox summary{justify-content:flex-start;padding:2px 0;font-weight:600}
+.diagBar{background:var(--soft);border-radius:14px;padding:6px 12px}
 .groupName svg:first-child{color:var(--sub);width:14px}
 .number{display:grid;place-items:center;border-radius:50%;width:30px;height:30px;flex:none;background:color-mix(in srgb,var(--primary) 12%,transparent)}
 .rank{border-top:1px solid var(--line);gap:3px;padding:5px 4px;cursor:grab}
@@ -247,7 +260,9 @@ footer .split section{bottom:calc(100% + 6px);top:auto}
 .lesson.ghost-exit{animation:ghostExit .2s var(--ease-emph) forwards}
 
 /* Subpages */
-.page{padding:18px;height:100%;min-width:1010px;min-height:630px}
+.page{padding:18px;min-width:860px;min-height:100%}
+.commandPage .cols{min-height:360px}
+.commandPage .log{min-height:140px}
 .panel{background:var(--paper);padding:24px;border-radius:24px;min-width:0;min-height:0;
   transition:background-color .25s var(--ease-emph),box-shadow .2s var(--ease-emph)}
 .cols{display:grid;grid-template-columns:minmax(0,65fr) minmax(0,35fr);gap:14px}
@@ -260,7 +275,7 @@ td:nth-child(2){max-width:180px}
 th{background:var(--soft);white-space:nowrap}
 td .chip{white-space:nowrap;font-size:12px}
 .log{background:var(--soft);border-radius:16px;padding:14px;font-size:13px;line-height:2}
-.verify{background:color-mix(in srgb,var(--sand) 45%,var(--paper));max-height:46%;overflow:auto}
+.verify{background:color-mix(in srgb,var(--sand) 45%,var(--paper));flex:none}
 .target{padding:16px 0;border-bottom:1px solid var(--line)}
 .target label{display:grid;text-align:center;font-size:13px}
 progress{width:135px;height:15px}
@@ -308,7 +323,7 @@ dialog.wide{width:min(1160px,95%);max-width:96%}
 .smart .choices button{font-size:12px;padding:5px 8px}
 .smart .choices select{width:125px;padding:4px 6px}
 .smart hr{margin:1px}
-.bell{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.bell{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-height:60dvh}
 .bell label{font-size:13px}
 .bell input[type=time]{padding:6px 3px}
 .locked{outline:1px dashed var(--primary);outline-offset:-2px}
@@ -329,8 +344,8 @@ dialog.wide{width:min(1160px,95%);max-width:96%}
 .preview{height:min(70dvh,680px);margin-bottom:12px}
 #watchList{max-height:60dvh}
 
-@keyframes toastIn{from{opacity:0;transform:translate(-50%,10px) scale(.96)}to{opacity:1;transform:translate(-50%,0) scale(1)}}
-#toast:not(:empty){position:fixed;bottom:74px;left:50%;transform:translateX(-50%);z-index:12;background:var(--ink);color:var(--paper);border-radius:24px;padding:12px 20px;pointer-events:none;animation:toastIn .2s var(--ease-emph) both}
+@keyframes toastIn{from{opacity:0;transform:translate(-50%,-10px) scale(.96)}to{opacity:1;transform:translate(-50%,0) scale(1)}}
+#toast:not(:empty){position:fixed;top:58px;left:50%;transform:translateX(-50%);z-index:20;background:var(--ink);color:var(--paper);border-radius:24px;padding:11px 20px;pointer-events:none;box-shadow:0 8px 24px #0003;animation:toastIn .2s var(--ease-emph) both}
 
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.01ms !important;animation-iteration-count:1 !important;transition-duration:.01ms !important}

@@ -66,6 +66,14 @@ test('TYKC sport type, per-week streak, score cap <= 100, same-teacher backup & 
   const sun=course('30','周末课','1-8','日')
   const miniHtml=miniature([sameT1,sun])
   assert.ok(miniHtml.includes('周六') && miniHtml.includes('周日'))
+
+  // onlyOpen 过滤已满教学班，且 tone 按课程类型映射无硬编码课名正则
+  const fullCls=prepare({class_id:'40',course_number:'OPT1',course_name:'实验网络课',teacher:'甲',credit:'2',selected:'50',capacity:'50',teaching_class_type:'FANKC',time_place:'1-16周 星期一 第1节-第2节'})
+  const openCls=prepare({class_id:'41',course_number:'OPT1',course_name:'实验网络课',teacher:'乙',credit:'2',selected:'10',capacity:'50',teaching_class_type:'FANKC',time_place:'1-16周 星期二 第1节-第2节'})
+  assert.equal(fullCls.tone,0)
+  const rOpen=solve([fullCls,openCls],{required:['OPT1'],onlyOpen:true})
+  assert.equal(rOpen.top.length,1)
+  assert.deepEqual(rOpen.top[0].groups[0],['41'])
 })
 test('calendar uses China local class times, escapes and folds UTF-8',()=>{
   const ics=calendar([{...a,name:'课,程;\\'+'测试'.repeat(25)},course('2','乙','9-17','日')],'2027-03-01')

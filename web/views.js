@@ -34,7 +34,7 @@ export function shell({s,data,page,list,online,auth}) {
     <div class="grow"></div>
     ${btn('connection',`<i class="status ${dotCls}"></i>${e(authLabel)} ${icon('chevron-down')}`,'',authCls,'点击管理 CDP 自动抓 Token / cURL / 网络自检')}
     ${chip(`学分 ${total}/22`,total>22?4:1)}
-    <button class="chip tone3" data-act="syncTime" id="clock" title="点击立即校准教务服务器时间"></button>`
+    <button class="chip ${a.clock_synced?'tone0':'tone1'}" data-act="syncTime" id="clock" title="点击立即校准教务服务器时间"></button>`
   document.querySelector('nav').innerHTML=modes.map((m,i)=>btn('nav',icon(symbols[i])+m,i,i===page?'active':'')).join('')
 }
 
@@ -89,15 +89,17 @@ function renderClassRow(c,{s,list,plan},compact=false) {
   const noteFlag=s.notes[c.id]?' · 备注':''
   const left=seatLeft(c)
   const capCls=left===0?'capFull':'capOk'
+  const seatText=left===0?`已满 ${e(c.selected)}/${e(c.capacity)}`:`已选 ${e(c.selected)}/${e(c.capacity)} · 余 ${left}`
   const titleHtml=compact
     ? `<strong>${starFlag}${e(c.teacher)}${noteFlag}</strong>
-       <small>${e(c.short||'时间待核')} · <span class="${capCls}">${e(c.selected)}/${e(c.capacity)}</span></small>`
+       <small>${e(c.short||'时间待核')} · <span class="${capCls}">${seatText}</span></small>`
     : `<strong>${starFlag}${e(c.name)}${noteFlag}</strong>
-       <small>${e(c.teacher)} · ${e(c.short||'时间待核')} · <span class="${capCls}">${e(c.selected)}/${e(c.capacity)}</span></small>`
-  return `<article class="${compact?'subRow':''} ${group?.[0]===c.id||isFixed?'inPlan':''}" data-hover="${c.id}" title="${e(c.time_place+'\n'+(s.notes[c.id]||c.examText))}">
+       <small>${e(c.teacher)} · ${e(c.short||'时间待核')} · <span class="${capCls}">${seatText}</span></small>`
+  const isP1=group?.[0]===c.id
+  return `<article class="${compact?'subRow':''} ${isP1||isFixed?'inPlan':''}" data-hover="${c.id}" title="${e(c.time_place+'\n'+(s.notes[c.id]||c.examText))}">
     ${btn('detail',titleHtml,c.id,'course')}
     ${hit?chip(conflict(hit,c),4):''}
-    ${btn('first',label,c.id,'tiny '+(group?.[0]===c.id||isFixed?'selected':'tone0'))}
+    ${btn('first',label,c.id,'tiny '+(isP1||isFixed?'selected':'tone0'),isP1?'再次点击移出首选':isFixed?'已标记为官方已选':'设为首选')}
     ${btn('backup','备',c.id,'tiny tone5','加入备选')}</article>`
 }
 
@@ -188,8 +190,14 @@ export function queue({plan,by,s,ui,list}) {
         <div class="grow"></div>${tool('remove','x','移出队列',id)}</div>`
     }).join('')
     return `<section class="group tone${c.tone} ${open?'open':''}" draggable="true" data-group="${i}" data-key="${e(c.key)}">
-      ${btn('expand',`${icon('grip-vertical')}<b class="number">${String(i+1).padStart(2,'0')}</b>
-        <div class="grow"><strong>${e(c.name)} ${isAlreadyFixed?'<span class="chip tone0">已选跳过</span>':''}</strong><small>${validIds.map((id,j)=>`P${j+1} ${e(by[id].teacher)}`).join(' / ')}</small></div><span class="chev">${icon('chevron-down')}</span>`,c.key,'groupName')}
+      <div class="groupBar">
+        ${btn('expand',`${icon('grip-vertical')}<b class="number">${String(i+1).padStart(2,'0')}</b>
+          <div class="grow"><strong>${e(c.name)} ${isAlreadyFixed?'<span class="chip tone0">已选跳过</span>':''}</strong><small>${validIds.map((id,j)=>`P${j+1} ${e(by[id].teacher)}`).join(' / ')}</small></div><span class="chev">${icon('chevron-down')}</span>`,c.key,'groupName')}
+        <div class="orderBtns">
+          ${i>0?tool('moveUp','chevron-up','上移优先级',String(i)):''}
+          ${i<plan.groups.length-1?tool('moveDown','chevron-down','下移优先级',String(i)):''}
+        </div>
+      </div>
       <div class="rankWrap"><div class="rankInner">${ranks}</div></div></section>`
   }).join('')||'<p class="empty">暂无首选课程</p>'
 }
@@ -202,7 +210,7 @@ export function planner(ctx) {
   return `<div class="planner pageEnter">
     <aside class="catalog stack">
       <div class="row"><h2>课程库 <small id="count">(${lib.courseCount} 门 · ${lib.count} 班)</small></h2><div class="grow"></div>
-      ${tool('openCloudScan','cloud-download','云端抓取最新课程 / 搜全校课')}${tool('reload','refresh-cw','刷新本地目录')}${tool('importCatalog','folder-input','合并课程目录')}</div>
+      ${btn('openCloudScan',icon('cloud-download')+'云端抓课','','tiny tone0','云端抓取最新课程 / 搜全校课')}${tool('reload','refresh-cw','刷新本地目录')}${tool('importCatalog','folder-input','合并课程目录')}</div>
       <div class="tabs">${categories.map((x,i)=>btn('tab',x,i,i===ui.tab?'active':'')).join('')}</div>
       <div class="search">${icon('search')}<input type="search" id="query" placeholder="搜索课程 / 教师 / 课号 / 教室" value="${e(ui.q)}"></div>
       <div class="row filters">${check('safe','隐藏冲突',ui.safe)}${check('open','仅看未满',ui.open)}
@@ -217,17 +225,21 @@ export function planner(ctx) {
     </aside>
     <section class="center stack">
       <div class="row"><h2>周课表</h2>${select('active',s.plans.map((p,i)=>[i,p.name]),s.active)}
-        ${tool('plans','ellipsis','管理方案')}<div class="grow"></div>
-        <div class="legend">${['方案内','通选','其他','实验','体育'].map((x,i)=>`<span><i class="tone${i}"></i>${x}</span>`).join('')}</div></div>
+        ${tool('plans','ellipsis','管理方案')}
+        <details class="exportMenu"><summary class="tiny tone5" title="导出当前课表方案">${icon('download')}导出</summary>
+          <section>${btn('png','导出高清 PNG')}${btn('ics','导出手机日历 .ics')}${btn('json','导出方案 JSON')}</section>
+        </details>
+        <div class="grow"></div>
+        <div class="legend">${['方案内','通选','全校','推荐','体育'].map((x,i)=>`<span><i class="tone${i}"></i>${x}</span>`).join('')}</div></div>
+      <small class="gridSubHint">提示：点击课表空白节次可反查该时段无冲突课程 · 悬停左侧列表可实时预览排课位置</small>
       <div id="hint" aria-live="polite"></div><div id="grid" class="grow"></div>
     </section>
     <aside class="queue stack"><div class="row"><h2>抢课优先队列 (${plan.groups.length} 项)</h2><div class="grow"></div>${tool('review','list-checks','查看冲突明细')}</div>
-      <small>按顺序抢课 · 拖拽调整优先级</small>
+      <small>按顺序抢课 · 拖拽或点 ↑/↓ 调整优先级</small>
       <div class="scroll grow">${queue(ctx)}</div></aside>
-    <footer><div class="row">${btn('review',`${icon('calendar-check')} 早八 ${summary.early} 天 · 空闲 ${summary.half} 半天`,'','tone0')}
-      ${btn('review',problems.length?`${problems.length} 项待核`:bad.length?`备选 ${bad.length} 项待核`:'备选链零冲突','',''+(problems.length||bad.length?'bad':'tone0'))}</div>
+    <footer><div class="row">${btn('review',`${icon('calendar-check')} 早八 ${summary.early} 天 · 空闲 ${summary.half} 半天 · ${problems.length?`${problems.length} 项冲突待核`:bad.length?`备选 ${bad.length} 项待核`:'零冲突 ✓'}`,'',problems.length||bad.length?'bad':'tone0','点击查看冲突与备选链明细')}</div>
       ${btn('smart',icon('sparkles')+'智能排课','','primary fab')}
-      ${split('command','进入抢课指挥室',btn('runDiag','网络全面自检')+btn('dry','Dry-Run 彩排')+btn('openCloudScan','云端抓取最新课表')+btn('png','导出课表 PNG'))}
+      ${split('command','进入抢课指挥室',btn('runDiag','网络全面自检')+btn('dry','Dry-Run 彩排'))}
     </footer></div>`
 }
 
@@ -236,11 +248,11 @@ export function smart({s,all,by},o) {
   return `<div class="smart"><section class="stack scroll">
     <h3>${icon('graduation-cap')}必选课与避雷</h3>
     <div class="flow choices">${o.required.map(k=>{
-      const name=all.find(c=>c.key===k).name
-      return btn('unrequire',e(name.length>5?name.slice(0,4)+'…':name)+' ×',k,'tone0',name)
+      const name=all.find(c=>c.key===k)?.name||k
+      return btn('unrequire',e(name.length>10?name.slice(0,9)+'…':name)+' ×',k,'tone0',name)
     }).join('')}
     ${select('require',[['','＋ 添加必选课'],...available],'')}</div>
-    <div class="flow">${check('sport','体育 1 门',o.sport)}${check('general','通选 1 门',o.general)}</div>
+    <div class="flow">${check('sport','体育 1 门',o.sport)}${check('general','通选 1 门',o.general)}${check('onlyOpen','仅排当前未满班',Boolean(o.onlyOpen))}</div>
     <small>已屏蔽 ${s.banned.length} 位教师 · 星标 ${s.stars.length} 项 · 已锁定 ${s.fixed.length} 门</small>
     <hr><h3>${icon('sliders-horizontal')}软偏好权重</h3>
     ${['少早八','少晚课','整天 / 半天空闲','减少连堂','优先星标'].map((x,i)=>`<label class="slider">${x}<input type="range" data-weight="${i}" value="${o.weights[i]}"><b>${o.weights[i]}%</b></label>`).join('')}
@@ -257,7 +269,7 @@ export function results(r) {
       ${chip(t.early+' 早八')}${chip(t.free[0]?t.free[0]+'全空':t.half+' 半天空闲',1)}${chip(sum(t.list)+' 学分',2)}
       ${chip(t.groups.reduce((n,g)=>n+g.length-1,0)+' 个备选',3)}</div>
       <div class="row">${miniature(t.list)}<div class="stack grow">
-      <small>${e(t.list.map(c=>c.teacher).join(' / '))}</small>
+      <small>${e(t.list.map(c=>`${c.name}(${c.teacher})`).join(' · '))}</small>
       <div class="flow">${btn('previewSmart','预览',i,'tone0')}${btn('applySmart','套用方案',i,'primary')}</div></div></div>
       </section>`).join('')||'<p class="empty">没有满足条件的方案。请检查必选课、22 学分上限和禁排时段。</p>')
 }
@@ -281,11 +293,11 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
   const beginStr=effBatch.begin_time||''
   const clockLabel=a.clock_synced
     ? `服务器偏差 ${(a.server_offset_ms/1000).toFixed(3)}s · RTT ${a.rtt_ms??'-'}ms`
-    : `未对时 · 本地偏差 ${offset} ms（建议点校准时间）`
+    : '未对时 · 点击「校准时间」对齐教务服务器时钟'
   const modeTag=run.active?(run.live?chip(run.wave===2?'实操 Wave 2 总对账':'实操运行中 · LIVE',4):chip('Dry-Run 彩排中',1)):chip('实操 & 彩排双模就绪',0)
   const winTxt=+(s.windowSize??3)===0?'全量':String(+(s.windowSize??3))
   const engChip=`窗口 ${winTxt} × 对冲 ${+(s.hedgeCount??1)} · ${s.strictVerify?'严格校验':'两波流'}`
-  return `<div class="page stack pageEnter"><section class="panel stack countdown">
+  return `<div class="page commandPage stack pageEnter"><section class="panel stack countdown">
     <div class="row">
       <h3>${beginStr?`距 ${e(beginStr)} 开抢`:'暂无预设开抢时间'} · ${a.clock_synced?'已对齐教务服务器时间':'本机时间（未对时）'}</h3>
       ${modeTag}
@@ -316,10 +328,10 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
       ${chip('安全护栏：严禁自动退课',2)}
       ${check('defer','通选预选延后至专业课正选后',s.defer)}
     </div>
-    ${diag?.checks?`<details class="diagBox" ${diag.open?'open':''}><summary>最近一次网络全面自检 (${e(diag.checked_at)}) · ${diag.all_ok?'全部绿灯通过 ✓':'存在待处理项，点击展开'}</summary>${diagList(diag)}</details>`:''}
+    ${diag?.checks?`<div class="diagBar row">${chip(`最近自检 ${e(diag.checked_at)} · ${diag.all_ok?'6/6 全部绿灯 ✓':'存在待处理项'}`,diag.all_ok?0:1)}<div class="grow"></div>${btn('showDiag','查看 6 项明细','','tiny tone2')}</div>`:''}
   </section>
-    <div class="cols grow"><section class="panel scroll"><h2>实时队列执行监控 ${chip(run.live?'volunteer.do → studentstatus.do 实操':'单队列 · 支持实操/彩排',run.live?0:2)}</h2>
-    <table><thead><tr><th>#</th><th>课程 / 老师</th><th>教学班</th><th>类型</th><th>两阶段状态</th><th>尝试</th><th>耗时</th></tr></thead>
+    <div class="cols grow"><section class="panel scroll"><h2>实时队列执行监控 ${chip(run.live?(s.strictVerify?'volunteer.do → studentstatus.do':'两波流 volunteer.do → courseResult.do'):'单队列 · 支持实操/彩排',run.live?0:2)}</h2>
+    <table><thead><tr><th>#</th><th>课程 / 老师</th><th>教学班</th><th>类型</th><th>状态</th><th>尝试</th><th>耗时</th></tr></thead>
     <tbody>${rows.map((g,i)=>{
       const step=run.steps[g[0]],c=by[step?.cid||g[0]]
       if(!c)return ''
@@ -329,24 +341,28 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
       return `<tr><td>${i+1}</td><td>${e(c.name)}<small>${e(c.teacher)}${c.batch_type==='01'?` · 志愿 ${s.wishes[c.id]||1}`:''}</small></td>
       <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(stText,stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
     }).join('')}</tbody></table></section>
-    <div class="stack"><section class="panel stack grow"><h2>实时通信日志</h2><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」体检，或选择「Dry-Run 彩排」/「实操倒计时待命」'}</div></section>
+    <div class="stack"><section class="panel stack grow"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」体检，或选择「Dry-Run 彩排」/「实操倒计时待命」'}</div></section>
     <section class="panel stack verify"><h2>官方课表终验 (courseResult.do)</h2><h3>已核验落袋 ${s.fixed.length} 门</h3>
     <div class="flow">${s.fixed.map(id=>chip(e(by[id]?.name||id))).join('')||'<small>尚未同步官方已选</small>'}</div>
     <div class="flow">${btn('syncSelected',icon('cloud-download')+'云端拉取官方已选','','primary')}${btn('miss','未中课程转捡漏','','outline')}</div></section></div>
     </div></div>`
 }
 
-export function radar({s,by,watch,auth}) {
+export function radar({s,by,watch,auth,run}) {
   const a=auth||{}
   const liveLabel=a.connected?'云端余量雷达 (capacity.do)':'本地目录雷达（认证后自动切云端 capacity.do）'
-  return `<div class="page stack pageEnter"><section class="panel flow"><h3><i class="status ${a.connected?'':'warn'}"></i>${liveLabel} · ${watch.on?'巡航中':'已暂停'}</h3>
+  const lastStep=run?.active&&run?.live?Object.values(run.steps||{})[0]:null
+  return `<div class="page stack pageEnter"><section class="panel stack">
+    <div class="flow"><h3><i class="status ${a.connected?'':'warn'}"></i>${liveLabel} · ${watch.on?'巡航中':'已暂停'}</h3>
     <span>探测 ${watch.count} 次</span><div class="grow"></div>
     ${select('interval',[4,8,15,30].map(v=>[v,v+'s ± 1.5s']),s.interval)}
     ${check('notify','桌面通知',s.notify)}${check('sound','提示音',s.sound)}
     ${check('autoSnatch','发现余量自动实操秒抢',Boolean(s.autoSnatch))}
     ${btn('probeRadar',icon('refresh-cw')+'立即探测','','tone0')}
     ${btn('watch',icon(watch.on?'pause':'play')+(watch.on?'暂停巡航':'开始巡航'),'','primary')}
-    ${btn('addWatch',icon('plus')+'添加蹲守课','','tone5')}</section>
+    ${btn('addWatch',icon('plus')+'添加蹲守课','','tone5')}</div>
+    ${run?.active&&run?.live?`<div class="diagBar row">${chip(`实时秒抢进行中 · ${lastStep?`${by[lastStep.cid]?.name||lastStep.cid} · ${lastStep.phase}`:'正在提交 volunteer.do'}`,4)}<div class="grow"></div>${btn('command','去指挥室看日志','','tiny tone2')}${btn('stop','停止秒抢','','tiny bad')}</div>`:''}
+    </section>
     <div class="cols grow"><section class="panel stack"><h2>蹲守目标列表 (${s.radar.length} 门)</h2>
     <small>最近探测 ${e(watch.updated)} · ${a.connected?'直连教务 capacity.do，不占用提交锁':'当前未认证，仅对比本地快照'}</small>
     <div class="scroll grow">${s.radar.filter(id=>by[id]).map(id=>{
@@ -359,7 +375,7 @@ export function radar({s,by,watch,auth}) {
       ${!other&&left&&a.connected?btn('snatchOne','秒抢',id,'tiny primary'):''}
       ${tool('radar','x','移出雷达',id)}</div>`
     }).join('')||'<p class="empty">尚未添加蹲守课程</p>'}</div></section>
-    <section class="panel timeline scroll"><h2>余量波动与命中记录</h2>
+    <section class="panel timeline scroll"><div class="row"><h2>余量波动与命中记录</h2><div class="grow"></div>${btn('copyHistory','复制','','tiny tone5')}${btn('clearHistory','清空','','tiny tone5')}</div>
     ${s.history.map((l,i)=>`<div><small>${e(l.time)}</small><p class="tone${i%4}">${e(l.text)}</p></div>`).join('')||'<p>暂无余量变化记录</p>'}</section>
     </div></div>`
 }
@@ -378,18 +394,16 @@ export function settings({s,data,offset,all,auth}) {
     <section class="panel stack">${head(0)}
       <label>认证状态 ${chip(authSummary,a.connected?0:a.cdp_open?1:4)}</label>
       <label>CDP 调试端口<input type="number" data-bind="cdpPort" min="1024" max="65535" value="${+(s.cdpPort||9222)}"></label>
-      <label>桌面浏览器 ${select('browser',data.browsers.map(x=>[x,x]),s.browser)}</label>
+      <label title="用于以独立桌面窗口启动本工作台的 Chromium 浏览器">工作台桌面窗口浏览器 ${select('browser',data.browsers.map(x=>[x,x]),s.browser)}</label>
       <small>本地目录 ${all.length} 个教学班 · 最近扫描 ${e(data.updated)} · ${e(data.campus)}</small>
       <div class="flow">
         ${btn('launchCdp',icon('globe')+'唤起调试浏览器','','primary')}
-        ${btn('assistLogin',icon('mouse-pointer-click')+'自动点登录 / 进选课','','tone0')}
         ${btn('refreshCdp',icon('key-round')+'自动抓 Token','','tone0')}
-        ${btn('openCurl',icon('terminal')+'刷新 / 粘贴 cURL','','tone2')}
-        ${btn('openCloudScan',icon('cloud-download')+'云端抓课','','tone1')}
+        ${btn('openCurl',icon('terminal')+'粘贴 / 刷新 cURL','','tone2')}
       </div>
     </section>
     <section class="panel stack">${head(1)}
-      <label>教务服务器偏差 ${chip(a.clock_synced?`${(a.server_offset_ms/1000).toFixed(3)}s (RTT ${a.rtt_ms??'-'}ms)`:`未对时`,a.clock_synced?0:1)}${btn('syncTime','校准时间','','tone3')}${btn('runDiag','网络全面自检','','tone0')}</label>
+      <label>教务服务器偏差 ${chip(a.clock_synced?`${(a.server_offset_ms/1000).toFixed(3)}s (RTT ${a.rtt_ms??'-'}ms)`:`未对时`,a.clock_synced?0:1)}${btn('syncTime','校准时间','','tone3')}</label>
       <div class="flow presetRow">
         <small style="margin-right:4px">并发预设</small>
         ${btn('preset','顺序冲刺 1×2','seq',+(s.windowSize??3)===1&&+(s.hedgeCount??1)===2?'tiny selected':'tiny tone5','windowSize=1, hedgeCount=2')}
@@ -422,9 +436,8 @@ export function settings({s,data,offset,all,auth}) {
       ${check('sessionGuard','全程自动保活 & 掉线无法恢复时自动置顶弹出浏览器',s.sessionGuard!==false)}
       <label>登录成功后调试浏览器 ${select('afterLoginBrowser',[['minimize','自动最小化到任务栏（推荐，保留CDP续签）'],['keep','保持打开不隐藏'],['close','自动关闭（仅靠HTTP保活）']],s.afterLoginBrowser||'minimize')}</label>
       ${check('defer','通选预选延迟至专业课正选完成后提交',s.defer)}
-      ${check('autoSnatch','捡漏雷达发现余量时自动实操秒抢',Boolean(s.autoSnatch))}
       <h3>已屏蔽教师</h3><div class="flow">${s.banned.map(t=>btn('unban',e(t)+' ×',t,'tone4')).join('')||'暂无'}</div>
-      <div class="flow">${btn('syncSelected','云端同步官方已选','','tone0')}${btn('review','查看时间冲突','','tone1')}</div>
+      <div class="flow">${btn('syncSelected','云端同步官方已选','','tone0')}</div>
     </section>
     <section class="panel stack">${head(3)}
       <div class="row">主题种子<div class="grow"></div>${['鼠尾草绿','雾霾蓝靛','暖陶土','暮色薰衣草'].map((v,i)=>btn('set',s.seed===i?'✓':'','seed:'+i,'swatch seed'+i,v)).join('')}</div>
