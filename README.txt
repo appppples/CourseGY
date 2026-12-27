@@ -1,117 +1,42 @@
-# 暨大选课工作台 · 桌面本地版
+# CourseGY · 暨大选课工作台（桌面本地版）
 
-在本目录双击「启动选课工作台.bat」。需要 Python 3.13 和 aiohttp，本机已具备。
-默认监听 127.0.0.1:8765，端口被占用时顺延。使用 Cent Browser、Chrome 或 Edge
-的独立窗口，配置存放在 .ui_app_profile。未检测到上述浏览器时使用默认浏览器。
-保留运行中的命令窗口。结束时关闭应用窗口，并在命令窗口按 Ctrl+C 退出服务。
-仅启动服务可运行 python workbench_server.py --no-window。
+在本目录双击「启动选课工作台.bat」，或在终端运行 `python workbench_server.py`。
+默认监听 `127.0.0.1:8765`（端口被占用时自动顺延），以 Cent Browser / Chrome / Edge
+独立 App 窗口启动，桌面窗口配置保存在 `.ui_app_profile`。仅启动后端服务可运行：
+`python workbench_server.py --no-window`。
 
-工作台与下面的旧版工具相互独立。工作台仅读取本地课程目录和配置中的参考班号，
-不读取登录凭据、不连接调试端口，不执行旧版脚本，也不会提交选课或退课。
+## 核心能力与安全红线
 
-## 排课与导出
+1. **CDP 自动认证与 cURL 兜底**：
+   - 可一键唤起带 `--remote-debugging-port=9222` 的独立调试浏览器（配置目录 `.browser_profile`），
+     扫码/账号登录后自动提取完整 Cookie（含 HttpOnly）与 Token，支持掉线自动续签。
+   - 严格合规：绝不尝试自动拖动、破解或绕过任何滑块/人机验证码；遇到验证码必须由人工完成。
+   - 同时保留「粘贴 / 刷新 cURL」入口，兼容 Chrome / Edge / Cent Browser 与 Windows `cmd` / `curl.exe` 格式。
+2. **可视化排课与智能排课**：
+   - 支持按课程聚合、多维排序、点空格反查、周次级位掩码冲突与撞考检测、22 学分上限校验。
+   - 智能排课支持必选课、体育/通选槽、教师星标/屏蔽、禁排时段锁与 P2/P3 无冲突备选链。
+   - 支持导出高清课表 PNG、标准 `.ics` 手机日历与方案 JSON；状态保存在 `workbench_state.json`。
+3. **抢课指挥室（Dry-Run 彩排 & 实操双模）**：
+   - 支持 6 项网络全面自检、独立「校准教务时间」（顶栏时钟 / 指挥室 / 设置页均可一键触发）、
+     Dry-Run 离线彩排、实操倒计时待命与立即开抢。
+   - 实操引擎对接金智教务 `volunteer.do` -> `studentstatus.do` 两阶段异步队列确认，按批次独立维护开闸探路状态，
+     并具备全局单实例互斥锁保护。
+   - **强制安全护栏**：所有选课请求固定 `operationType="1"`，全系统严禁自动退课（绝不调用任何退课接口）。
+4. **云端余量雷达（捡漏）**：
+   - 认证后自动直连 `teachingclass/capacity.do` 低频限流巡航，发现余量由 0 转正时桌面通知与响铃，
+     巡航中勾选自动秒抢可按队列依次提交。
 
-1. 首次载入展示 courses_config.py 中的参考方案。参考班号不代表已经选中。
-   全校标签可检索本地全部教学班。刷新按钮重读 courses_catalog.json，
-   文件按钮可合并同结构 JSON 中的新班号。目录有更新时以主文件记录为准。
-2. 点击课程名称查看详情，标星、记录备注、屏蔽教师、加入雷达或手动标记官方已选。
-   已选标记跨方案生效，优先于同课程规划班级。取消标记不会改变教务网站的数据。
-3. 点击空格反查，悬停查看预览。点击方案名旁的更多菜单管理方案。
-   队列支持拖动组与组内顺位，展开后可预览和移除班级。手动排课允许暂存冲突。
-4. 智能排课用周次、星期、节次、考试区间与 22 学分上限筛选组合。
-   搜索最多检查 180000 个分支，达到上限时显示当前最佳结果。套用会新建方案。
-   课程资格、绑定实验、人数和官方选课限制须另行核实。未公布的考试无法判断。
-5. 设置页可切换主题或密度。导出日历前核对节次钟点，选择校历第一周的周一。
-   日历使用北京时间逐次生成上课事件，未计入节假日调课。PNG 含当前首选及已选。
-   方案 JSON 仅含本方案班号、顺位、名称与志愿，需要对应课程目录才能导入。
-   方案、已选标记、备注、偏好等在首次更改后写入 workbench_state.json。
-   请避免同时打开多个工作台编辑同一文件。
+## 命令行独立工具
 
-## 本地彩排和余量提示
+- `python scanner.py`：扫描全部可选批次并原子写入 `courses_catalog.json` 与 `selectable_courses.txt`
+- `python scanner.py --keyword 体育`：按关键字搜索全校课并安全合并进目录
+- `python snatcher.py --dry-run`：命令行完整彩排演练（不真实提交）
+- `python snatcher.py` / `python snatcher.py --now` / `python snatcher.py --mode leak --now`：命令行正式抢课 / 捡漏
 
-指挥室通过 WebSocket 顺次模拟入队和结果确认，按目录容量判断是否切换备选。
-点击顶栏可刷新本地目录、校对本地服务时钟或打开教务网站。计时偏差仅相对本机服务，
-不代表教务服务器时间。官方结果请在教务网站核对。指挥室没有真实提交模式。
-雷达低频重读本地目录，文件发生更新且余量由零转正时可通知。静态快照不会自行更新。
-工作台关闭或暂停时不继续监测。通知需要桌面权限，响铃需要浏览器允许播放。
+## 回归测试（纯本地 Mock，不向教务系统发真实选课请求）
 
-## 回归测试
+- `python -m unittest -v test_workbench.py`
+- `node --test test_scheduler.mjs`
+- `node test_ui.cjs http://127.0.0.1:8765/`（需要 Playwright 和 Edge，测试全程使用本地 Mock 状态）
 
-在项目目录执行 python -m unittest -v test_workbench 和 node --test test_scheduler.mjs。
-运行中的服务可用 node test_ui.cjs http://127.0.0.1:8765/ 检查。
-浏览器测试额外需要 Playwright 和 Edge，测试使用内存状态并生成 review-*.png。
-前端运行无须 Node 或打包。图标使用 Lucide 0.468.0，许可见 web/LICENSE-lucide.txt。
-
----
-
-# 暨大抢课工具箱 v2 使用说明（旧版独立脚本，与桌面端无关）
-
-## 快速上手（告别手动 F12 复制 cURL！）
-
-### 1. 打开调试浏览器并登录（自动获取 Cookie + Token）
-
-双击运行目录里的 **`打开调试浏览器.bat`**，会自动弹出独立的 Cent Browser/Chrome/Edge 窗口（端口 `9222`，不干扰你日常使用的浏览器）。
-
-在弹出的窗口里正常扫码或账号登录 `https://jwxk.jnu.edu.cn`，进入选课界面即可。
-
-> 备用方式：如果你不想开调试浏览器，也依然兼容老办法——把浏览器复制的 cURL 粘贴到 `curl_input.txt`，脚本会自动兜底使用。
-
-### 2. 扫描本学期所有可选课程
-
-```bash
-python scanner.py
-```
-
-- 自动识别你当前全部可选批次（例如专业课正选、通选课预选）
-- 生成可读清单 `selectable_courses.txt`（附可直接复制的配置模板）
-- 同时生成 `courses_catalog.json`（抢课脚本会自动读取它来精准匹配每门课的 `batch_code` 和 `teachingClassType`）
-
-想单独搜索体育课或跨院选修课（不会覆盖主目录，会自动合并）：
-
-```bash
-python scanner.py --keyword 体育
-```
-
-### 3. 配置要抢的课
-
-打开 `courses_config.py`，修改 `COURSE_LIST`：
-- **把最抢手的课放列表最前面**（脚本按列表顺序优先抢）
-- 同一门课多个老师用相同的 `group`，`priority` 越小越优先（`1 > 2 > 3`）
-- `START_TIME = "AUTO"` 会自动读取官方批次开抢时间，无需手改
-
-### 4. 开抢前彩排演练（强烈建议！）
-
-```bash
-python snatcher.py --dry-run
-```
-
-会完整测试认证、服务器毫秒级对时、课程类型解析与发包构造，**不会真正提交选课**。
-
-### 5. 正式开抢 / 捡漏
-
-```bash
-# 正式开抢（提前 5~15 分钟运行，自动倒计时 + 定时保活 + 302自动刷新Token）
-python snatcher.py
-
-# 已经开闸，立刻补抢
-python snatcher.py --now
-
-# 捡漏模式（满员持续低频刷退课）
-python snatcher.py --mode leak --now
-```
-
----
-
-## 文件说明
-
-| 文件 | 说明 |
-|------|------|
-| `打开调试浏览器.bat` | 一键启动带 `--remote-debugging-port=9222` 的独立浏览器 |
-| `courses_config.py` | 抢课配置文件（每次只需改这个文件） |
-| `scanner.py` | 全自动扫课工具（支持方案内/推荐/通选/全校/关键字搜索） |
-| `snatcher.py` | 新一代异步抢课主程序（自动对时 + 队列结果真确认 + 保活 + 302热刷新） |
-| `jnu_auth.py` | 自动 CDP 抓 Cookie/Token + cURL 兜底 + 服务器对时模块 |
-| `courses_catalog.json` | `scanner.py` 生成的结构化课程目录 |
-| `selectable_courses.txt` | `scanner.py` 生成的可读课程清单 |
-| `snatch.log` | 抢课详细运行日志 |
-| `CourseSelect_final*.py` / `course_scanner.py` | 旧版脚本（保留作备份） |
+前端运行无需 Node 打包。图标使用 Lucide 0.468.0，许可见 `web/LICENSE-lucide.txt`。

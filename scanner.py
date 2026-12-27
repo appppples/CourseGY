@@ -20,7 +20,7 @@ import json
 import os
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -45,10 +45,16 @@ def _parse_time_str(item: Dict[str, Any]) -> str:
     day_map = {"1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "日"}
     for t in time_list:
         day = day_map.get(str(t.get("dayOfWeek", "")), "?")
-        b = t.get("beginSection", "?")
-        e = t.get("endSection", "?")
-        w = t.get("weekName", "")
-        parts.append(f"周{day} {b}-{e}节({w})")
+        b = str(t.get("beginSection") or "?")
+        e = str(t.get("endSection") or b)
+        w = str(t.get("weekName") or "").strip()
+        if w and "周" not in w:
+            w = f"{w}周"
+        sec = f"第{b}节-第{e}节" if b != e else f"第{b}节"
+        room = str(t.get("teachingPlace") or t.get("placeName") or "").strip()
+        prefix = f"{w} " if w else ""
+        suffix = f" {room}" if room else ""
+        parts.append(f"{prefix}星期{day} {sec}{suffix}".strip())
     return ", ".join(parts) if parts else "未安排"
 
 
@@ -154,18 +160,20 @@ def fetch_category(
             "pageNumber": str(page),
             "order": "",
         }
-        resp = session.post(url, data={"querySetting": json.dumps(qs, separators=(",", ":"))}, timeout=15)
+        try:
+            resp = session.post(url, data={"querySetting": json.dumps(qs, separators=(",", ":"))}, timeout=15, allow_redirects=False)
+        except Exception as exc:
+            raise RuntimeError(f"{endpoint} ({teaching_class_type}) 第 {page + 1} 页请求失败: {exc}") from exc
+        if resp.status_code in (301, 302, 303, 307, 308, 401, 403):
+            raise RuntimeError(f"{endpoint} ({teaching_class_type}) 登录态失效 (HTTP {resp.status_code})")
         if resp.status_code != 200:
-            print(f"    [!] {endpoint} ({teaching_class_type}) HTTP {resp.status_code}")
-            break
+            raise RuntimeError(f"{endpoint} ({teaching_class_type}) 第 {page + 1} 页 HTTP {resp.status_code}")
         try:
             j = resp.json()
-        except Exception:
-            print(f"    [!] {endpoint} ({teaching_class_type}) 非 JSON 响应，可能登录过期")
-            break
+        except Exception as exc:
+            raise RuntimeError(f"{endpoint} ({teaching_class_type}) 第 {page + 1} 页非 JSON 响应，可能登录过期") from exc
         if str(j.get("code")) != "1":
-            print(f"    [!] {endpoint} ({teaching_class_type}) code={j.get('code')} msg={j.get('msg')}")
-            break
+            raise RuntimeError(f"{endpoint} ({teaching_class_type}) 第 {page + 1} 页异常 code={j.get('code')} msg={j.get('msg')}")
 
         data_list = j.get("dataList") or []
         total = int(j.get("totalCount") or 0)
@@ -183,20 +191,75 @@ def fetch_category(
     return collected
 
 
+def _load_state_referenced_ids(state_path: Optional[str]) -> set[str]:
+    """读取 workbench_state.json 中方案、官方已选、雷达引用的全部 class_id。"""
+    refs: set[str] = set()
+    if not state_path or not os.path.exists(state_path):
+        return refs
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            return refs
+        for cid in st.get("fixed") or []:
+            if isinstance(cid, str) and cid:
+                refs.add(cid)
+        for cid in st.get("radar") or []:
+            if isinstance(cid, str) and cid:
+                refs.add(cid)
+        for plan in st.get("plans") or []:
+            if not isinstance(plan, dict):
+                continue
+            for g in plan.get("groups") or []:
+                if isinstance(g, list):
+                    for cid in g:
+                        if isinstance(cid, str) and cid:
+                            refs.add(cid)
+    except Exception:
+        pass
+    return refs
+
+
+def _merge_course_preserving_type(old_c: Optional[Dict[str, Any]], new_c: Dict[str, Any]) -> Dict[str, Any]:
+    """合并课程时保护已有真实类型（FANKC/TJKC/XGXK/TYKC），防止被 QXKC 降级覆盖。"""
+    merged = dict(new_c)
+    if old_c:
+        old_type = str(old_c.get("teaching_class_type") or "")
+        new_type = str(new_c.get("teaching_class_type") or "")
+        if new_type == "QXKC" and old_type and old_type != "QXKC":
+            merged["teaching_class_type"] = old_type
+    return merged
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp_path, path)
+
+
 def scan_all(
     source: str = "auto",
     cdp_port: int = 9222,
     include_qxkc: bool = False,
     keyword: str = "",
     all_campus: bool = False,
+    auth: Optional[AuthContext] = None,
+    student_data: Optional[Dict[str, Any]] = None,
+    catalog_path: Optional[str] = None,
+    state_path: Optional[str] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
-    auth, student_data = get_valid_auth(source=source, cdp_port=cdp_port, fallback_student_code="")
+    if auth is None or student_data is None:
+        auth, student_data = get_valid_auth(source=source, cdp_port=cdp_port, fallback_student_code="")
     batches = get_selectable_batches(student_data)
     if not batches:
         print("[!] 当前没有 canSelect=1 的可选批次。")
         return {}, []
 
-    print(f"\n[*] 学生: {auth.student_name} ({auth.student_code}) | 校区: {student_data.get('campusName')}({auth.campus}) | 学院: {student_data.get('collegeName')}")
+    target_catalog = catalog_path or CATALOG_FILE
+    target_state = state_path or os.path.join(BASE_DIR, "workbench_state.json")
+
+    print(f"\n[*] 学生: {auth.student_name} | 校区: {student_data.get('campusName')}({auth.campus}) | 学院: {student_data.get('collegeName')}")
     print(f"[*] 检测到 {len(batches)} 个可选批次:")
     for i, b in enumerate(batches, 1):
         print(f"    [{i}] {b['name']} ({b['typeName']}) | 开抢: {b['beginTime']} ~ {b['endTime']} | code={b['code']}")
@@ -204,6 +267,7 @@ def scan_all(
     session = requests.Session()
     catalog: Dict[str, Dict[str, Any]] = {}
     ordered_courses: List[Dict[str, Any]] = []
+    scanned_types: set[str] = set()
 
     for b in batches:
         print(f"\n[*] 正在扫描批次: {b['name']} ({b['typeName']})")
@@ -212,11 +276,15 @@ def scan_all(
 
         tasks: List[Tuple[str, str]] = []
         if keyword:
-            # 关键字精准搜索模式：走 QXKC/XGXK/FANKC
+            # 关键字精准搜索模式：完整覆盖 FANKC/TJKC/XGXK/TYKC/QXKC，且高优先级类型在前避免被 QXKC 覆盖
             if str(b.get("displayFANKC")) == "1":
                 tasks.append(("programCourse.do", "FANKC"))
+            if str(b.get("displayTJKC")) == "1":
+                tasks.append(("recommendedCourse.do", "TJKC"))
             if str(b.get("displayXGXK")) == "1":
                 tasks.append(("publicCourse.do", "XGXK"))
+            if str(b.get("displayTYKC")) == "1":
+                tasks.append(("publicCourse.do", "TYKC"))
             if str(b.get("displayALLKC")) == "1":
                 tasks.append(("publicCourse.do", "QXKC"))
         else:
@@ -233,8 +301,9 @@ def scan_all(
 
         seen_in_batch = set()
         for ep, tct in tasks:
-            # FANKC/TJKC 优先级高于 QXKC，避免覆盖真实类型
-            qc = f"Y,{keyword}" if (keyword and tct in ("XGXK", "QXKC")) else keyword
+            scanned_types.add(tct)
+            # FANKC/TJKC/XGXK/TYKC 优先级高于 QXKC，避免覆盖真实类型
+            qc = f"Y,{keyword}" if (keyword and tct in ("XGXK", "QXKC", "TYKC")) else keyword
             campus_arg = "" if all_campus else auth.campus
             items = fetch_category(
                 session=session,
@@ -251,24 +320,43 @@ def scan_all(
                     continue
                 seen_in_batch.add(key)
                 ordered_courses.append(c)
-                # 写入 catalog（若同一 class_id 已存在，保留 FANKC/TJKC/XGXK 优先于 QXKC）
-                if c["class_id"] not in catalog or catalog[c["class_id"]]["teaching_class_type"] == "QXKC":
-                    catalog[c["class_id"]] = c
+                # 写入 catalog（若同一 class_id 已存在，保留 FANKC/TJKC/XGXK/TYKC 优先于 QXKC）
+                existing = catalog.get(c["class_id"])
+                if existing is None or existing.get("teaching_class_type") == "QXKC":
+                    catalog[c["class_id"]] = _merge_course_preserving_type(existing, c)
 
-    # 如果是 --keyword 搜索模式，合并进现有 catalog，不覆盖之前扫出来的完整课程目录
-    if keyword and os.path.exists(CATALOG_FILE):
+    # 读取旧目录用于合并保护（防止覆盖历史方案引用或未扫描类型的课程，并防止 QXKC 降级覆盖）
+    old_courses: Dict[str, Dict[str, Any]] = {}
+    if os.path.exists(target_catalog):
         try:
-            old_payload = json.load(open(CATALOG_FILE, "r", encoding="utf-8"))
-            old_courses = old_payload.get("courses") or {}
-            merged = dict(old_courses)
-            merged.update(catalog)
-            catalog_to_save = merged
+            with open(target_catalog, "r", encoding="utf-8") as f:
+                old_payload = json.load(f)
+            if isinstance(old_payload, dict) and isinstance(old_payload.get("courses"), dict):
+                old_courses = old_payload["courses"]
         except Exception:
-            catalog_to_save = catalog
-    else:
-        catalog_to_save = catalog
+            old_courses = {}
 
-    # 保存结构化 JSON（给 snatcher.py 自动补全 batch_code / teaching_class_type 用）
+    if keyword:
+        merged: Dict[str, Dict[str, Any]] = dict(old_courses)
+        for cid, c in catalog.items():
+            merged[cid] = _merge_course_preserving_type(old_courses.get(cid), c)
+        catalog_to_save = merged
+    else:
+        referenced_ids = _load_state_referenced_ids(target_state)
+        merged = {}
+        # 1. 先写入本次抓到的最新课程（保护非 QXKC 类型不被降级）
+        for cid, c in catalog.items():
+            merged[cid] = _merge_course_preserving_type(old_courses.get(cid), c)
+        # 2. 保留旧目录中被当前工作台状态引用、或属于本次未扫描类型（如历史搜索的 QXKC/TYKC）的课程
+        for cid, old_c in old_courses.items():
+            if cid in merged:
+                continue
+            old_tct = str(old_c.get("teaching_class_type") or "")
+            if cid in referenced_ids or (old_tct and old_tct not in scanned_types):
+                merged[cid] = old_c
+        catalog_to_save = merged
+
+    # 保存结构化 JSON（原子写盘，避免中途损坏覆盖旧文件）
     payload = {
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "student": {
@@ -291,11 +379,10 @@ def scan_all(
         ],
         "courses": catalog_to_save,
     }
-    with open(CATALOG_FILE, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    _atomic_write_text(target_catalog, json.dumps(payload, ensure_ascii=False, indent=2))
 
     if keyword:
-        print(f"\n[*] 关键字「{keyword}」命中 {len(ordered_courses)} 个教学班（已自动合并写入 courses_catalog.json）：")
+        print(f"\n[*] 关键字「{keyword}」命中 {len(ordered_courses)} 个教学班（已自动合并写入 {os.path.basename(target_catalog)}）：")
         for idx, c in enumerate(ordered_courses, 1):
             print(
                 f"  [{idx:02d}] {c['course_name']} | {c['teacher']} | {c['teaching_class_type']} | "
@@ -303,50 +390,51 @@ def scan_all(
             )
         return catalog, ordered_courses
 
-    # 保存人类易读的文本清单
-    lines: List[str] = [
-        f"暨大选课扫描结果 - {payload['updated_at']}",
-        f"学生: {auth.student_name} ({auth.student_code}) | 校区: {student_data.get('campusName')}({auth.campus})",
-        f"总计教学班: {len(ordered_courses)} 个（去重 class_id: {len(catalog)} 个）",
-        "",
-    ]
+    # 仅在写入默认主目录时同步生成人类易读文本清单（原子写盘）
+    if catalog_path is None:
+        lines: List[str] = [
+            f"暨大选课扫描结果 - {payload['updated_at']}",
+            f"校区: {student_data.get('campusName')}({auth.campus})",
+            f"总计教学班: {len(ordered_courses)} 个（去重 class_id: {len(catalog)} 个，目录保留总计: {len(catalog_to_save)} 个）",
+            "",
+        ]
 
-    for b in batches:
-        b_courses = [c for c in ordered_courses if c["batch_code"] == b["code"]]
-        lines.append("=" * 72)
-        lines.append(f"【批次】{b['name']} ({b['typeName']}) | 开抢: {b['beginTime']}")
-        lines.append(f"       batch_code = {b['code']} | 共 {len(b_courses)} 个教学班")
-        lines.append("=" * 72)
-        for idx, c in enumerate(b_courses, 1):
-            full_tag = "[满]" if c["is_full"] else "[余]"
-            conflict_tag = " [冲突]" if c["is_conflict"] else ""
-            test_tag = " [含实验]" if c["has_test"] else ""
-            sel_tag = "" if c["can_select"] == "1" else " [不可选]"
-            lines.append(
-                f"[{idx:03d}] {c['course_name']} | {c['teacher']} | {c['credit']}学分 | {c['nature']} | "
-                f"类型={c['teaching_class_type']} {full_tag}({c['selected']}/{c['capacity']}){conflict_tag}{test_tag}{sel_tag}"
-            )
-            lines.append(f"      class_id: {c['class_id']} | 时间地点: {c['time_place']}")
-            if c["ext_info"]:
-                lines.append(f"      备注: {c['ext_info']}")
+        for b in batches:
+            b_courses = [c for c in ordered_courses if c["batch_code"] == b["code"]]
+            lines.append("=" * 72)
+            lines.append(f"【批次】{b['name']} ({b['typeName']}) | 开抢: {b['beginTime']}")
+            lines.append(f"       batch_code = {b['code']} | 共 {len(b_courses)} 个教学班")
+            lines.append("=" * 72)
+            for idx, c in enumerate(b_courses, 1):
+                full_tag = "[满]" if c["is_full"] else "[余]"
+                conflict_tag = " [冲突]" if c["is_conflict"] else ""
+                test_tag = " [含实验]" if c["has_test"] else ""
+                sel_tag = "" if c["can_select"] == "1" else " [不可选]"
+                lines.append(
+                    f"[{idx:03d}] {c['course_name']} | {c['teacher']} | {c['credit']}学分 | {c['nature']} | "
+                    f"类型={c['teaching_class_type']} {full_tag}({c['selected']}/{c['capacity']}){conflict_tag}{test_tag}{sel_tag}"
+                )
+                lines.append(f"      class_id: {c['class_id']} | 时间地点: {c['time_place']}")
+                if c["ext_info"]:
+                    lines.append(f"      备注: {c['ext_info']}")
 
-        lines.append("\n--- 可直接复制到 courses_config.py 的模板 ---")
-        for c in b_courses:
-            if c["can_select"] != "1":
-                continue
-            extra = ', "choose_volunteer": "1"' if b.get("typeCode") == "01" else ""
-            lines.append(
-                f'    {{"name": "{c["course_name"]}-{c["teacher"]}", "class_id": "{c["class_id"]}"{extra}}},  '
-                f'# {c["teaching_class_type"]} | {c["time_place"]}'
-            )
-        lines.append("")
+            lines.append("\n--- 可直接复制到 courses_config.py 的模板 ---")
+            for c in b_courses:
+                if c["can_select"] != "1":
+                    continue
+                extra = ', "choose_volunteer": "1"' if b.get("typeCode") == "01" else ""
+                lines.append(
+                    f'    {{"name": "{c["course_name"]}-{c["teacher"]}", "class_id": "{c["class_id"]}"{extra}}},  '
+                    f'# {c["teaching_class_type"]} | {c["time_place"]}'
+                )
+            lines.append("")
 
-    with open(TEXT_OUT_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+        _atomic_write_text(TEXT_OUT_FILE, "\n".join(lines))
 
-    print(f"\n[+] 扫描完成！共获取 {len(catalog)} 个教学班。")
-    print(f"    结构化目录（抢课脚本自动读取）: {CATALOG_FILE}")
-    print(f"    可读课程清单（挑课看这里）    : {TEXT_OUT_FILE}")
+    print(f"\n[+] 扫描完成！共获取 {len(catalog)} 个教学班（目录总计 {len(catalog_to_save)} 个）。")
+    print(f"    结构化目录（抢课脚本自动读取）: {target_catalog}")
+    if catalog_path is None:
+        print(f"    可读课程清单（挑课看这里）    : {TEXT_OUT_FILE}")
     return catalog, ordered_courses
 
 

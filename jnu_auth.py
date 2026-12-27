@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -82,8 +83,17 @@ def find_browser_executable() -> Optional[str]:
     return None
 
 
-_LOCAL_SESSION = requests.Session()
-_LOCAL_SESSION.trust_env = False
+_LOCAL_TLS = threading.local()
+
+
+def _get_local_session() -> requests.Session:
+    """每线程独立本地 Session（trust_env=False），避免跨线程共享 requests.Session。"""
+    sess = getattr(_LOCAL_TLS, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.trust_env = False
+        _LOCAL_TLS.session = sess
+    return sess
 
 
 def _cdp_host_urls(port: int) -> List[str]:
@@ -92,9 +102,10 @@ def _cdp_host_urls(port: int) -> List[str]:
 
 def cdp_base_url(port: int = DEFAULT_CDP_PORT) -> Optional[str]:
     """探测本地 CDP 端点（同时兼容 IPv4 127.0.0.1 与 IPv6 [::1]，避免 9222 被其他本地进程占用 IPv4 时误判）。"""
+    sess = _get_local_session()
     for base in _cdp_host_urls(port):
         try:
-            r = _LOCAL_SESSION.get(f"{base}/json/version", timeout=0.4)
+            r = sess.get(f"{base}/json/version", timeout=0.4)
             if r.status_code == 200 and "webSocketDebuggerUrl" in r.text:
                 return base
         except Exception:
@@ -107,7 +118,7 @@ def list_cdp_tabs(port: int = DEFAULT_CDP_PORT) -> Tuple[Optional[str], List[Dic
     if not base:
         return None, []
     try:
-        tabs = _LOCAL_SESSION.get(f"{base}/json/list", timeout=1.5).json()
+        tabs = _get_local_session().get(f"{base}/json/list", timeout=1.5).json()
         return base, (tabs if isinstance(tabs, list) else [])
     except Exception:
         return base, []
@@ -126,13 +137,313 @@ def is_cdp_available(port: int = DEFAULT_CDP_PORT) -> bool:
     return cdp_base_url(port) is not None
 
 
+_DEBUG_BROWSER_PIDS: Dict[int, int] = {}
+
+
+async def _cdp_bring_tab_front(ws_url: str) -> None:
+    import websockets
+    async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, open_timeout=3) as ws:
+        await ws.send(json.dumps({"id": 1, "method": "Page.bringToFront", "params": {}}))
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.recv(), timeout=1.5)
+
+
+async def _cdp_browser_close(ws_url: str) -> bool:
+    import websockets
+    async with websockets.connect(ws_url, max_size=4 * 1024 * 1024, open_timeout=3) as ws:
+        await ws.send(json.dumps({"id": 1, "method": "Browser.close", "params": {}}))
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(ws.recv(), timeout=1.5)
+    return True
+
+
+_WIN32_INITIALIZED = False
+
+
+def _setup_win32_api():
+    """在 64 位 Windows 下统一补全所有用到的 user32 / kernel32 函数 argtypes 与 restype。"""
+    global _WIN32_INITIALIZED
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if _WIN32_INITIALIZED:
+        return user32, kernel32
+
+    wndenumproc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [wndenumproc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
+    user32.SwitchToThisWindow.restype = None
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    kernel32.GetCurrentThreadId.argtypes = []
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    _WIN32_INITIALIZED = True
+    return user32, kernel32
+
+
+def _find_debug_browser_pids(port: int) -> set[int]:
+    """通过进程命令行精准识别带 --remote-debugging-port={port} 或 .browser_profile 的调试浏览器 PID 集合。"""
+    pids: set[int] = set()
+    recorded = _DEBUG_BROWSER_PIDS.get(port)
+    if recorded:
+        pids.add(recorded)
+    if os.name != "nt":
+        return pids
+
+    port_re = re.compile(rf"--remote-debugging-port={int(port)}(?:\b|$|\s)", re.IGNORECASE)
+    profile_marker = ".browser_profile"
+
+    # 优先尝试 psutil（如果已安装，耗时仅数毫秒）
+    try:
+        import psutil  # type: ignore
+        matched_parents: set[int] = set()
+        procs = []
+        for p in psutil.process_iter(["pid", "ppid", "cmdline"]):
+            cmdline = " ".join(p.info.get("cmdline") or [])
+            if not cmdline:
+                continue
+            procs.append((p.info["pid"], p.info.get("ppid"), cmdline))
+            if port_re.search(cmdline) or profile_marker in cmdline.lower():
+                pids.add(int(p.info["pid"]))
+                if p.info.get("ppid"):
+                    matched_parents.add(int(p.info["ppid"]))
+        for pid, ppid, _cmd in procs:
+            if ppid in pids:
+                pids.add(int(pid))
+        return pids
+    except Exception:
+        pass
+
+    # 回退使用 PowerShell CIM 查询 Win32_Process 命令行（隐藏控制台窗口）
+    try:
+        ps_cmd = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -and ("
+            f"$_.CommandLine -match '--remote-debugging-port={int(port)}(\\b|$)' -or "
+            "$_.CommandLine -like '*.browser_profile*'"
+            ") } | ForEach-Object { \"$($_.ProcessId),$($_.ParentProcessId)\" }"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            creationflags=creationflags,
+            text=True,
+        )
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(",")
+            if parts and parts[0].strip().isdigit():
+                pids.add(int(parts[0].strip()))
+    except Exception:
+        pass
+    return pids
+
+
+def _find_debug_browser_hwnds(port: int, tab_titles: Optional[List[str]] = None) -> List[int]:
+    """仅通过调试浏览器真实进程 PID 精准定位顶级窗口 HWND，绝不按宽泛标题误伤日常浏览器。"""
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    user32, _ = _setup_win32_api()
+    target_pids = _find_debug_browser_pids(port)
+    if not target_pids:
+        return []
+
+    pid_matches: List[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def enum_cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        if "Chrome_WidgetWin" not in cls_buf.value:
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value
+        if "暨大选课工作台" in title or "Course Select" in title:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in target_pids:
+            pid_matches.append(hwnd)
+        return True
+
+    user32.EnumWindows(enum_cb, 0)
+    return pid_matches
+
+
+def _win32_raise_browser_window(port: int, tab_titles: Optional[List[str]] = None) -> bool:
+    """在 64 位 Windows 下真正把调试浏览器窗口置顶弹出到 GUI 最前面。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        user32, kernel32 = _setup_win32_api()
+        hwnds = _find_debug_browser_hwnds(port, tab_titles)
+        if not hwnds:
+            return False
+
+        hwnd = hwnds[0]
+        SW_SHOW = 5
+        SW_RESTORE = 9
+        HWND_TOPMOST = ctypes.c_void_p(-1)
+        HWND_NOTOPMOST = ctypes.c_void_p(-2)
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_SHOWWINDOW = 0x0040
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+
+        attached_fg = False
+        attached_tgt = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if tgt_tid and tgt_tid != cur_tid:
+                attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+
+            user32.ShowWindow(hwnd, SW_RESTORE if user32.IsIconic(hwnd) else SW_SHOW)
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            user32.SwitchToThisWindow(hwnd, True)
+        finally:
+            if attached_tgt:
+                user32.AttachThreadInput(cur_tid, tgt_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
+    except Exception:
+        return False
+
+
+def bring_debug_browser_to_front(port: int = DEFAULT_CDP_PORT) -> bool:
+    """把调试浏览器（及教务/登录标签页）置顶弹出到 GUI 窗口最前面。"""
+    base, tabs = list_cdp_tabs(port)
+    titles: List[str] = []
+    if base and tabs:
+        pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+        jnu_or_cas = [
+            t for t in pages
+            if any(h in (t.get("url") or "") for h in ("jwxk.jnu.edu.cn", "icas.jnu.edu.cn", "/cas/login"))
+        ]
+        target = (jnu_or_cas or pages)[0] if (jnu_or_cas or pages) else None
+        titles = [str(t.get("title") or "") for t in (jnu_or_cas or pages)]
+        if target:
+            with contextlib.suppress(Exception):
+                asyncio.run(_cdp_bring_tab_front(_fix_ws_url(target["webSocketDebuggerUrl"], base)))
+    return _win32_raise_browser_window(port, titles)
+
+
+def minimize_debug_browser(port: int = DEFAULT_CDP_PORT) -> bool:
+    """将调试浏览器最小化到任务栏（不遮挡界面，同时保持 CDP 9222 在线用于自动抓 Token 与无感续签）。"""
+    if os.name != "nt":
+        return False
+    try:
+        user32, _ = _setup_win32_api()
+        hwnds = _find_debug_browser_hwnds(port)
+        if not hwnds:
+            return False
+        SW_MINIMIZE = 6
+        for hwnd in hwnds:
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
+        return True
+    except Exception:
+        return False
+
+
+def close_debug_browser(port: int = DEFAULT_CDP_PORT) -> bool:
+    """优雅关闭调试浏览器（优先通过 CDP Browser.close，避免下次弹出“未正确关闭/恢复页面”提示）。"""
+    base = cdp_base_url(port)
+    closed = False
+    if base:
+        try:
+            ver = _get_local_session().get(f"{base}/json/version", timeout=1.5).json()
+            ws_url = ver.get("webSocketDebuggerUrl")
+            if ws_url:
+                closed = asyncio.run(_cdp_browser_close(_fix_ws_url(ws_url, base)))
+        except Exception:
+            pass
+
+    if closed:
+        for _ in range(15):
+            time.sleep(0.1)
+            if not is_cdp_available(port):
+                _DEBUG_BROWSER_PIDS.pop(port, None)
+                return True
+
+    # 兜底：仅向精准匹配的调试浏览器窗口发送 WM_CLOSE（优雅关闭）
+    if os.name == "nt":
+        try:
+            user32, _ = _setup_win32_api()
+            WM_CLOSE = 0x0010
+            hwnds = _find_debug_browser_hwnds(port)
+            for hwnd in hwnds:
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            if hwnds:
+                _DEBUG_BROWSER_PIDS.pop(port, None)
+                return True
+        except Exception:
+            pass
+    return closed
+
+
 def launch_debug_browser(
     port: int = DEFAULT_CDP_PORT,
     profile_dir: Optional[str] = None,
     url: str = JWXK_HOME,
 ) -> bool:
-    """启动带 --remote-debugging-port 的独立浏览器窗口（不干扰你日常使用的浏览器）。"""
+    """启动带 --remote-debugging-port 的独立浏览器窗口并置顶弹出到 GUI 前面。"""
     if is_cdp_available(port):
+        bring_debug_browser_to_front(port)
         return True
     exe = find_browser_executable()
     if not exe:
@@ -149,10 +460,16 @@ def launch_debug_browser(
         "--no-default-browser-check",
         url,
     ]
-    subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(20):
-        time.sleep(0.3)
+    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _DEBUG_BROWSER_PIDS[port] = proc.pid
+    for _ in range(25):
+        time.sleep(0.25)
         if is_cdp_available(port):
+            # 多次短间隔置顶，确保窗口完全创建并压过当前 GUI 窗口
+            for delay in (0.15, 0.35):
+                time.sleep(delay)
+                if bring_debug_browser_to_front(port):
+                    break
             return True
     return False
 
@@ -290,115 +607,6 @@ def reload_cdp_jnu_tab(port: int = DEFAULT_CDP_PORT) -> bool:
     return False
 
 
-async def _cdp_assist_target(ws_url: str, preferred_keyword: str = "专业课选课轮次") -> Dict[str, Any]:
-    """
-    在调试浏览器当前页面执行合规辅助点击：
-    1. 若处于 CAS 登录页且已自动填充密码：若存在可见滑块/验证码，立即停止交由人工完成；否则点击「立即登录」。
-    2. 若处于 jwxk.jnu.edu.cn 首页且出现轮次选择弹窗：勾选匹配 preferred_keyword（默认专业课选课轮次）的单选框并点击「确认」。
-    3. 若已在选课主界面（grablessons.do / curriculavariable.do）：直接返回就绪。
-    """
-    import websockets
-
-    js = f"""(() => {{
-        const href = location.href || '';
-        const textAll = document.body ? (document.body.innerText || '') : '';
-        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
-
-        // 1. 处于统一身份认证登录页
-        if (href.includes('icas.jnu.edu.cn') || href.includes('/cas/login')) {{
-            // 严格遵守：若页面已弹出滑块拼图/人机验证码，绝不触碰，立刻交由人工完成
-            if (/向右拖动滑块|填充拼图|请完成安全验证|滑动验证/.test(textAll)) {{
-                return JSON.stringify({{stage: 'captcha_required', href, message: '检测到滑块验证码，请在调试浏览器中手动拖动拼图，完成后工作台会自动继续进入选课'}});
-            }}
-            const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
-            if (loginBtn && visible(loginBtn)) {{
-                const pwd = document.querySelector('input[type=password]');
-                if (pwd && !pwd.value) {{
-                    return JSON.stringify({{stage: 'need_password', href, message: '浏览器尚未填充密码，请先在登录页填入或让浏览器自动填充后再点登录'}});
-                }}
-                loginBtn.click();
-                return JSON.stringify({{stage: 'clicked_login', href, message: '已点击「立即登录」，若弹出滑块验证码请手动拖动拼图'}});
-            }}
-            return JSON.stringify({{stage: 'waiting_login', href, message: '当前处于登录页，等待登录完成'}});
-        }}
-
-        // 2. 已进入选课子界面
-        if (href.includes('grablessons.do') || href.includes('curriculavariable.do')) {{
-            return JSON.stringify({{stage: 'already_in_course_page', href, message: '已处于选课页面'}});
-        }}
-
-        // 3. 处于 jwxk.jnu.edu.cn 首页：检测轮次弹窗并选择目标轮次 + 点确认
-        if (href.includes('jwxk.jnu.edu.cn')) {{
-            const radios = [...document.querySelectorAll('input[type=radio][name="electiveBatchSelect"]')].filter(r => !r.disabled);
-            const kw = {json.dumps(preferred_keyword, ensure_ascii=False)};
-            let targetRadio = radios.find(r => (r.closest('tr')?.innerText || '').includes(kw));
-            if (!targetRadio) targetRadio = radios.find(r => (r.closest('tr')?.innerText || '').includes('专业课'));
-            if (!targetRadio && radios.length) targetRadio = radios[radios.length - 1];
-            const confirmBtn = [...document.querySelectorAll('button,a,input[type=button]')].find(el => visible(el) && ((el.innerText || el.value || '').trim() === '确认'));
-
-            if (targetRadio && confirmBtn) {{
-                const rowTitle = (targetRadio.closest('tr')?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
-                if (!targetRadio.checked) targetRadio.click();
-                confirmBtn.click();
-                setTimeout(() => {{
-                    const startBtn = document.querySelector('#courseBtn');
-                    if (startBtn && visible(startBtn)) startBtn.click();
-                }}, 400);
-                return JSON.stringify({{stage: 'confirmed_batch', href, batch: rowTitle, message: '已自动选择「' + rowTitle + '」并点击确认进入选课'}});
-            }}
-            const startBtn = document.querySelector('#courseBtn');
-            if (startBtn && visible(startBtn)) {{
-                startBtn.click();
-                return JSON.stringify({{stage: 'confirmed_batch', href, message: '已点击「开始选课」进入选课界面'}});
-            }}
-            if (sessionStorage.getItem('token')) {{
-                return JSON.stringify({{stage: 'home_authenticated', href, message: '已在选课系统首页且拿到 Token'}});
-            }}
-        }}
-        return JSON.stringify({{stage: 'idle', href, message: '未找到可点击的登录或轮次确认按钮'}});
-    }})()"""
-
-    async with websockets.connect(ws_url, max_size=8 * 1024 * 1024, open_timeout=5) as ws:
-        await ws.send(json.dumps({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {"expression": js, "returnByValue": True},
-        }))
-        while True:
-            raw = await asyncio.wait_for(ws.recv(), timeout=5)
-            msg = json.loads(raw)
-            if msg.get("id") == 1:
-                val = msg.get("result", {}).get("result", {}).get("value", "{}")
-                return json.loads(val) if val else {"stage": "idle", "message": "无返回"}
-
-
-def assist_cdp_login(port: int = DEFAULT_CDP_PORT, preferred_keyword: str = "专业课选课轮次") -> Dict[str, Any]:
-    """
-    合规辅助点击登录与选择选课轮次（不识别/不绕过任何验证码；遇滑块立刻停下提醒人工处理）。
-    """
-    base, tabs = list_cdp_tabs(port)
-    if not base:
-        return {"ok": False, "stage": "no_cdp", "message": f"未检测到调试浏览器 (CDP :{port})，请先点击「唤起调试浏览器」"}
-
-    pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-    jnu_tabs = [t for t in pages if "jwxk.jnu.edu.cn" in (t.get("url") or "")]
-    cas_tabs = [t for t in pages if "icas.jnu.edu.cn" in (t.get("url") or "") or "/cas/login" in (t.get("url") or "")]
-    ordered = sorted(jnu_tabs, key=lambda t: ("grablessons" in (t.get("url") or ""), "curriculavariable" in (t.get("url") or ""))) + cas_tabs
-    if not ordered:
-        return {"ok": False, "stage": "no_tab", "message": "调试浏览器中未打开暨大登录页或选课页"}
-
-    for tab in ordered:
-        try:
-            ws_url = _fix_ws_url(tab["webSocketDebuggerUrl"], base)
-            res = asyncio.run(_cdp_assist_target(ws_url, preferred_keyword))
-            res["ok"] = res.get("stage") not in ("idle", "need_password")
-            if res.get("stage") != "idle":
-                return res
-        except Exception as exc:
-            return {"ok": False, "stage": "error", "message": f"辅助点击异常: {exc}"}
-    return {"ok": False, "stage": "idle", "message": "当前页面无可点击的登录或轮次确认按钮"}
-
-
 async def watch_and_fast_assist_cdp(
     port: int = DEFAULT_CDP_PORT,
     preferred_keyword: str = "专业课选课轮次",
@@ -406,12 +614,11 @@ async def watch_and_fast_assist_cdp(
     on_event=None,
 ) -> Dict[str, Any]:
     """
-    毫秒级（60ms 轮询，复用持久 CDP WebSocket）登录后接力器：
+    毫秒级（复用持久 CDP WebSocket）登录后接力器：
     - 绝不触碰/识别/绕过滑块验证码！
-    - 在 CAS 登录页被动监听网易易盾 NECaptchaValidate 值或验证成功状态：
-      一旦你手动划完滑块，60ms 内立即自动点击「立即登录」；
-    - 跳到 jwxk.jnu.edu.cn 后，60ms 内秒选「专业课选课轮次」→ 点「确认」→ 点「开始选课」；
-    - 进入 grablessons.do?token=... 后立即提取 Cookie(含HttpOnly) 与 Token 返回！
+    - 在 CAS 登录页被动监听滑块容器/文案消失与账号密码就绪，页内去重单次点击「立即登录」；
+    - 跳到 jwxk.jnu.edu.cn 后，自动勾选「专业课选课轮次」→ 点「确认」→ 点「开始选课」；
+    - 定期巡检新打开的 jwxk 标签页，进入选课页后短暂等待 studentInfo 就绪后返回提取 Cookie 与 Token！
     """
     import websockets
 
@@ -424,78 +631,133 @@ async def watch_and_fast_assist_cdp(
             except Exception:
                 pass
 
-    probe_js = f"""(() => {{
+    probe_js = """(() => {
         const href = location.href || '';
-        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const isCasUrl = u => u.includes('icas.jnu.edu.cn') || u.includes('/cas/login');
+        const visible = el => {
+            if (!el) return false;
+            const st = getComputedStyle(el);
+            if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const hasVisibleCaptcha = () => {
+            const sels = ['#captcha', '.yidun_panel', '.yidun_popup', '.yidun_modal', '.yidun_bgimg', '[class*="yidun_pop"]'];
+            for (const s of sels) {
+                const els = document.querySelectorAll(s);
+                for (const el of els) {
+                    if (visible(el)) return true;
+                }
+            }
+            const txt = document.body ? (document.body.innerText || '') : '';
+            if (/向右拖动滑块|填充拼图|请完成安全验证|滑动验证/.test(txt)) return true;
+            return false;
+        };
 
-        if (href.includes('icas.jnu.edu.cn') || href.includes('/cas/login')) {{
-            // 注意：页面前面有一个旧版隐藏 #code 同名 input，必须检查所有 input[name="NECaptchaValidate"]！
-            const neInputs = [...document.querySelectorAll('input[name="NECaptchaValidate"]')];
-            const neVal = neInputs.some(el => (el.value || '').trim().length > 0);
-            const yidunSuccess = !!document.querySelector('.yidun--success') ||
-                [...document.querySelectorAll('.yidun_tips__text')].some(el => (el.innerText || '').includes('成功'));
-            const pwd = document.querySelector('input[type=password]');
-            const hasPwd = !!(pwd && pwd.value);
+        if (isCasUrl(href)) {
+            const capHidden = !hasVisibleCaptcha();
+            const un = document.querySelector('#un');
+            const pd = document.querySelector('#pd');
+            const formReady = !!(un && pd && visible(un) && visible(pd));
+            const autofilled = !!(pd && (pd.value.length > 0 || (pd.matches && pd.matches(':-webkit-autofill')))) &&
+                !!(un && (un.value.trim().length > 0 || (un.matches && un.matches(':-webkit-autofill'))));
             const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
             const hasLoginBtn = !!(loginBtn && visible(loginBtn));
-            // 同步挂一个页内极速监听器，一旦网易易盾回调写入任意 NECaptchaValidate 或加上 .yidun--success，0~20ms 内直接触发点击
-            if (!window.__jnuFastClickHook && hasLoginBtn) {{
-                window.__jnuFastClickHook = true;
-                let fired = false;
-                const tryNow = () => {{
-                    if (fired) return;
-                    const ok = [...document.querySelectorAll('input[name="NECaptchaValidate"]')].some(el => (el.value || '').trim().length > 0)
-                        || !!document.querySelector('.yidun--success');
-                    if (ok) {{
-                        const btn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
-                        if (btn && visible(btn)) {{
-                            fired = true;
-                            btn.click();
-                        }}
-                    }}
-                }};
-                const obs = new MutationObserver(tryNow);
-                obs.observe(document.body, {{subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'value']}});
-                const iv = setInterval(() => {{
-                    if (fired || !location.href.includes('cas/login')) {{ clearInterval(iv); obs.disconnect(); return; }}
-                    tryNow();
-                }}, 20);
-            }}
-            return JSON.stringify({{
-                page: 'cas', href, neVal, yidunSuccess, hasPwd, hasLoginBtn
-            }});
-        }}
+            const readyToClick = capHidden && formReady && autofilled && hasLoginBtn;
 
-        if (href.includes('grablessons.do') || href.includes('curriculavariable.do')) {{
+            // 统一页内单点锁，防止 MutationObserver 与 Python 主循环双重触发 click()
+            if (!window.__jnuFastClickHook3) {
+                window.__jnuFastClickHook3 = true;
+                window.__jnuLoginClickedAt = window.__jnuLoginClickedAt || 0;
+                const tryClick = () => {
+                    if (!isCasUrl(location.href || '')) return;
+                    if (Date.now() - (window.__jnuLoginClickedAt || 0) < 2500) return;
+                    if (hasVisibleCaptcha()) return;
+                    const u = document.querySelector('#un');
+                    const p = document.querySelector('#pd');
+                    const b = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
+                    if (u && p && visible(u) && visible(p) && b && visible(b)) {
+                        const uOk = u.value.trim().length > 0 || (u.matches && u.matches(':-webkit-autofill'));
+                        const pOk = p.value.length > 0 || (p.matches && p.matches(':-webkit-autofill'));
+                        if (uOk && pOk) {
+                            window.__jnuLoginClickedAt = Date.now();
+                            window.__jnuLoginJustClicked = true;
+                            b.click();
+                        }
+                    }
+                };
+                const target = document.querySelector('#login_content') || document.body;
+                const obs = new MutationObserver(tryClick);
+                obs.observe(target, {subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'value']});
+                const iv = setInterval(() => {
+                    if (!isCasUrl(location.href || '')) { clearInterval(iv); obs.disconnect(); return; }
+                    tryClick();
+                }, 20);
+                tryClick();
+            }
+            const hookClicked = !!window.__jnuLoginJustClicked;
+            if (hookClicked) window.__jnuLoginJustClicked = false;
+            const recentlyClicked = (Date.now() - (window.__jnuLoginClickedAt || 0)) < 2500;
+            return JSON.stringify({
+                page: 'cas', href, capHidden, formReady, autofilled, hasLoginBtn,
+                readyToClick, hookClicked, recentlyClicked
+            });
+        }
+
+        if (href.includes('grablessons.do') || href.includes('curriculavariable.do')) {
             let token = '';
-            try {{ token = sessionStorage.getItem('token') || ''; }} catch(e) {{}}
-            if (!token) {{
+            let hasStudentInfo = false;
+            try { token = sessionStorage.getItem('token') || ''; } catch(e) {}
+            try {
+                const si = JSON.parse(sessionStorage.getItem('studentInfo') || '{}');
+                hasStudentInfo = !!(si && si.code);
+            } catch(e) {}
+            if (!token) {
                 const m = href.match(/[?&]token=([^&#]+)/);
                 if (m) token = decodeURIComponent(m[1]);
-            }}
-            return JSON.stringify({{page: 'course', href, hasToken: !!token}});
-        }}
+            }
+            return JSON.stringify({page: 'course', href, hasToken: !!token, hasStudentInfo});
+        }
 
-        if (href.includes('jwxk.jnu.edu.cn')) {{
+        if (href.includes('jwxk.jnu.edu.cn')) {
             const radios = [...document.querySelectorAll('input[type=radio][name="electiveBatchSelect"]')].filter(r => !r.disabled);
             const confirmBtn = [...document.querySelectorAll('button,a,input[type=button]')].find(el => visible(el) && ((el.innerText || el.value || '').trim() === '确认'));
             const startBtn = document.querySelector('#courseBtn');
-            return JSON.stringify({{
+            let hasToken = false;
+            let hasStudentInfo = false;
+            try { hasToken = !!sessionStorage.getItem('token'); } catch(e) {}
+            try {
+                const si = JSON.parse(sessionStorage.getItem('studentInfo') || '{}');
+                hasStudentInfo = !!(si && si.code);
+            } catch(e) {}
+            return JSON.stringify({
                 page: 'jwxk_home',
                 href,
                 hasModal: !!(radios.length && confirmBtn),
                 hasStartBtn: !!(startBtn && visible(startBtn)),
-                hasToken: !!sessionStorage.getItem('token')
-            }});
-        }}
+                hasToken,
+                hasStudentInfo
+            });
+        }
 
-        return JSON.stringify({{page: 'other', href}});
-    }})()"""
+        return JSON.stringify({page: 'other', href});
+    })()"""
 
     click_login_js = """(() => {
-        const visible = el => !!el && el.offsetParent !== null && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        if (Date.now() - (window.__jnuLoginClickedAt || 0) < 2500) return false;
+        const visible = el => {
+            if (!el) return false;
+            const st = getComputedStyle(el);
+            if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
         const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
-        if (loginBtn && visible(loginBtn)) { loginBtn.click(); return true; }
+        if (loginBtn && visible(loginBtn)) {
+            window.__jnuLoginClickedAt = Date.now();
+            loginBtn.click();
+            return true;
+        }
         return false;
     })()"""
 
@@ -522,11 +784,34 @@ async def watch_and_fast_assist_cdp(
         return false;
     })()"""
 
+    def pick_best_tab(tabs: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+
+        def score(t: Dict[str, Any]) -> int:
+            u = t.get("url") or ""
+            if "grablessons.do" in u or "curriculavariable.do" in u:
+                return 30 + (10 if "token=" in u else 0)
+            if "jwxk.jnu.edu.cn" in u:
+                return 20 + (5 if "token=" in u else 0)
+            if "icas.jnu.edu.cn" in u or "/cas/login" in u:
+                return 10
+            return 0
+
+        scored = [(score(t), t) for t in pages]
+        scored = [x for x in scored if x[0] > 0]
+        if not scored:
+            return None
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored[0][1]
+
     deadline = time.monotonic() + timeout_sec
     last_stage = ""
     clicked_login_at = 0.0
     clicked_batch_at = 0.0
     clicked_start_at = 0.0
+    last_tab_scan = 0.0
+    course_token_since = 0.0
+    home_token_since = 0.0
     ws = None
     ws_target_url = ""
     msg_id = 0
@@ -548,25 +833,34 @@ async def watch_and_fast_assist_cdp(
 
     try:
         while time.monotonic() < deadline:
-            # 1. 确保连上了正确的目标标签页（复用同一 WebSocket，减少握手开销）
-            if ws is None:
+            now = time.monotonic()
+            # 1. 连接目标标签页，或定期巡检是否新开了更高优先级的 jwxk 选课标签页
+            if ws is None or (now - last_tab_scan >= 0.8):
+                last_tab_scan = now
                 base, tabs = await asyncio.to_thread(list_cdp_tabs, port)
                 if not base:
                     return {"ok": False, "stage": "no_cdp", "message": f"未检测到调试浏览器 (CDP :{port})"}
-                pages = [t for t in tabs if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-                jnu_tabs = [t for t in pages if "jwxk.jnu.edu.cn" in (t.get("url") or "")]
-                cas_tabs = [t for t in pages if "icas.jnu.edu.cn" in (t.get("url") or "") or "/cas/login" in (t.get("url") or "")]
-                pick = (jnu_tabs + cas_tabs)[0] if (jnu_tabs + cas_tabs) else None
+                pick = pick_best_tab(tabs)
                 if not pick:
-                    await asyncio.sleep(0.15)
-                    continue
-                ws_target_url = _fix_ws_url(pick["webSocketDebuggerUrl"], base)
-                try:
-                    ws = await websockets.connect(ws_target_url, max_size=8 * 1024 * 1024, open_timeout=3)
-                except Exception:
-                    ws = None
-                    await asyncio.sleep(0.15)
-                    continue
+                    if ws is None:
+                        await asyncio.sleep(0.15)
+                        continue
+                else:
+                    new_ws_url = _fix_ws_url(pick["webSocketDebuggerUrl"], base)
+                    if ws is None or new_ws_url != ws_target_url:
+                        if ws is not None:
+                            with contextlib.suppress(Exception):
+                                await ws.close()
+                            ws = None
+                        ws_target_url = new_ws_url
+                        try:
+                            ws = await websockets.connect(ws_target_url, max_size=8 * 1024 * 1024, open_timeout=3)
+                            home_token_since = 0.0
+                            course_token_since = 0.0
+                        except Exception:
+                            ws = None
+                            await asyncio.sleep(0.15)
+                            continue
 
             try:
                 raw_state = await eval_on_ws(ws, probe_js)
@@ -582,45 +876,58 @@ async def watch_and_fast_assist_cdp(
             page_kind = st.get("page")
 
             if page_kind == "cas":
-                now = time.monotonic()
-                if st.get("neVal") or st.get("yidunSuccess"):
-                    # 检测到你刚手动划完滑块！立刻秒点「立即登录」
-                    if st.get("hasLoginBtn") and (now - clicked_login_at > 1.2):
-                        clicked = await eval_on_ws(ws, click_login_js)
-                        if clicked:
-                            clicked_login_at = now
-                            last_stage = "clicked_login"
-                            await emit("clicked_login", "检测到滑块已通过，已秒点「立即登录」跳转中...")
-                else:
+                home_token_since = 0.0
+                course_token_since = 0.0
+                if st.get("hookClicked"):
+                    clicked_login_at = now
+                    last_stage = "clicked_login"
+                    await emit("clicked_login", "滑块已收起且密码就绪，已自动点击「立即登录」跳转中...")
+                elif st.get("readyToClick") and not st.get("recentlyClicked") and (now - clicked_login_at > 2.5):
+                    clicked = await eval_on_ws(ws, click_login_js)
+                    if clicked:
+                        clicked_login_at = now
+                        last_stage = "clicked_login"
+                        await emit("clicked_login", "滑块已收起且密码就绪，已瞬间点击「立即登录」跳转中...")
+                elif not st.get("readyToClick") and not st.get("recentlyClicked"):
                     if last_stage != "waiting_captcha":
                         last_stage = "waiting_captcha"
-                        tip = "检测到登录页滑块，等你手动划完后将 60ms 内自动秒点登录并进选课！"
-                        if not st.get("hasPwd"):
-                            tip = "请确认密码已填充并手动划完滑块，划完后将自动秒点登录并进选课！"
-                        await emit("waiting_captcha", tip)
-                await asyncio.sleep(0.03)
+                        await emit("waiting_captcha", "等待手动划完滑块并填好密码，完成后将自动点击登录！")
+                await asyncio.sleep(0.04)
                 continue
 
             if page_kind == "jwxk_home":
-                now = time.monotonic()
+                course_token_since = 0.0
                 if st.get("hasModal") and (now - clicked_batch_at > 1.0):
+                    home_token_since = 0.0
                     chosen = await eval_on_ws(ws, click_batch_js)
                     if chosen:
                         clicked_batch_at = now
                         last_stage = "confirmed_batch"
                         await emit("confirmed_batch", f"已秒选「{chosen}」并确认，准备进入选课页...")
                 elif st.get("hasStartBtn") and (now - clicked_start_at > 1.0):
+                    home_token_since = 0.0
                     clicked = await eval_on_ws(ws, click_start_js)
                     if clicked:
                         clicked_start_at = now
                         last_stage = "clicked_start"
                         await emit("clicked_start", "已秒点「开始选课」，正在跳转抓 Token...")
-                await asyncio.sleep(0.03)
+                elif st.get("hasToken") and not st.get("hasModal") and not st.get("hasStartBtn"):
+                    if home_token_since == 0.0:
+                        home_token_since = now
+                    elif now - home_token_since >= 3.5:
+                        await emit("ready", "已在选课首页获取到有效 Token，正在提取登录态...")
+                        return {"ok": True, "stage": "ready", "href": st.get("href", ""), "message": "已自动完成登录接力并提取 Token！"}
+                await asyncio.sleep(0.04)
                 continue
 
             if page_kind == "course" and st.get("hasToken"):
-                await emit("ready", "已进入选课页面，正在提取完整 Cookie 与 Token...")
-                return {"ok": True, "stage": "ready", "href": st.get("href", ""), "message": "已自动完成登录接力并进入选课页面！"}
+                if course_token_since == 0.0:
+                    course_token_since = now
+                if st.get("hasStudentInfo") or (now - course_token_since >= 1.8):
+                    await emit("ready", "已进入选课页面，正在提取完整 Cookie 与 Token...")
+                    return {"ok": True, "stage": "ready", "href": st.get("href", ""), "message": "已自动完成登录接力并进入选课页面！"}
+                await asyncio.sleep(0.08)
+                continue
 
             await asyncio.sleep(0.08)
 
@@ -660,15 +967,26 @@ def wait_for_cdp_login(
     return None
 
 
-def parse_curl_file(filepath: str) -> Optional[AuthContext]:
-    """从 curl_input.txt 提取 Cookie、Token、studentCode、批次与课程类型映射。"""
-    if not os.path.exists(filepath):
-        return None
-    with open(filepath, "r", encoding="utf-8") as f:
-        text = f.read()
+def _normalize_curl_text(text: str) -> str:
+    """兼容 Windows cmd (`Copy as cURL (cmd)` 的 `^"` / `^\\n` / `^%`) 与 `curl.exe`。"""
+    s = (text or "").replace("\r\n", "\n")
+    # 检测 Windows cmd 转义特征（^" 或行尾续行 ^）
+    if '^"' in s or re.search(r"\^\s*\n", s):
+        s = re.sub(r"\^\s*\n", " ", s)
+        s = re.sub(r"\^([^\n])", r"\1", s)
+    # 兼容 bash 反斜杠续行
+    s = re.sub(r"\\\s*\n", " ", s)
+    return s
 
-    # 兼容 curl 'https://...' 和 curl "https://..."
-    curl_blocks = re.split(r"(?=curl\s+['\"]https?://)", text)
+
+def parse_curl_text(text: str) -> Optional[AuthContext]:
+    """从 cURL 文本提取 Cookie、Token、studentCode、批次与课程类型映射。"""
+    if not text or not text.strip():
+        return None
+    norm = _normalize_curl_text(text)
+
+    # 兼容 curl / curl.exe、单引号/双引号/无引号 URL
+    curl_blocks = re.split(r"(?=curl(?:\.exe)?\s+['\"]?https?://)", norm, flags=re.IGNORECASE)
 
     cookie = ""
     token = ""
@@ -716,8 +1034,14 @@ def parse_curl_file(filepath: str) -> Optional[AuthContext]:
                     if tm:
                         token = urllib.parse.unquote(tm.group(1))
 
+        # URL 也可兜底提取 studentCode（如 /student/2025000000.do）
+        if not student_code:
+            sm = re.search(r"/student/(\d+)\.do", block)
+            if sm:
+                student_code = sm.group(1)
+
         # Body data
-        dm = re.search(r"(?:--data-raw|--data|-d)\s+['\"]([^'\"]+)['\"]", block)
+        dm = re.search(r"(?:--data-raw|--data-binary|--data|-d)\s+['\"]([^'\"]+)['\"]", block)
         if not dm:
             continue
         raw_data = dm.group(1)
@@ -761,30 +1085,79 @@ def parse_curl_file(filepath: str) -> Optional[AuthContext]:
     )
 
 
+def parse_curl_file(filepath: str) -> Optional[AuthContext]:
+    """从 curl_input.txt 提取 Cookie、Token、studentCode、批次与课程类型映射。"""
+    if not os.path.exists(filepath):
+        return None
+    with open(filepath, "r", encoding="utf-8") as f:
+        return parse_curl_text(f.read())
+
+
+def verify_student_status(
+    auth: AuthContext,
+    fallback_student_code: str = "",
+    timeout: float = 8.0,
+) -> Tuple[str, Optional[Dict[str, Any]], str]:
+    """
+    验证 Cookie/Token 是否存活，明确区分：
+      - ("ok", data, "")
+      - ("auth_fail", None, reason): 301/302/401/403、CAS/登录 HTML、JSON code=302/401/403 或明确失效提示
+      - ("transient", None, reason): 超时、网络抖动、5xx/429 等瞬时异常
+    """
+    stu_code = auth.student_code or fallback_student_code
+    if not stu_code:
+        return "auth_fail", None, "缺少学号(studentCode)"
+    url = f"{BASE_URL}/student/{stu_code}.do?timestamp={int(time.time() * 1000)}"
+    try:
+        r = requests.get(url, headers=auth.build_headers(), timeout=timeout, allow_redirects=False)
+    except requests.RequestException as e:
+        return "transient", None, f"网络异常: {e}"
+    except Exception as e:
+        return "transient", None, f"请求异常: {e}"
+
+    if r.status_code in (301, 302, 303, 307, 308, 401, 403):
+        return "auth_fail", None, f"HTTP {r.status_code} 登录态失效"
+    if r.status_code >= 500 or r.status_code == 429:
+        return "transient", None, f"HTTP {r.status_code} 服务端繁忙"
+
+    txt = r.text or ""
+    low = txt.lower()
+    if "<html" in low or "<!doctype html" in low:
+        if "统一身份认证" in txt or "icas.jnu.edu.cn" in low or "/cas/login" in low or "login" in low:
+            return "auth_fail", None, "服务端返回登录页 HTML"
+        return "transient", None, f"HTTP {r.status_code} 返回非预期 HTML"
+
+    if r.status_code != 200:
+        return "transient", None, f"HTTP {r.status_code}"
+
+    try:
+        j = r.json()
+    except Exception:
+        return "transient", None, "非 JSON 响应"
+
+    code = str(j.get("code", ""))
+    msg = str(j.get("msg") or "")
+    if code == "1" and isinstance(j.get("data"), dict):
+        data = j["data"]
+        auth.student_code = str(data.get("code") or stu_code)
+        auth.campus = str(data.get("campus") or auth.campus or "2")
+        auth.student_name = str(data.get("name") or "")
+        return "ok", data, ""
+
+    ml = msg.lower()
+    if code in ("302", "401", "403") or any(k in ml for k in ("登录失效", "未登录", "请先登录", "token过期", "token失效", "expired", "重新登录")):
+        return "auth_fail", None, f"认证失效(code={code}): {msg}"
+    return "transient", None, f"接口返回异常(code={code}): {msg}"
+
+
 def verify_and_fetch_student(
     auth: AuthContext,
     fallback_student_code: str = "",
     timeout: float = 8.0,
 ) -> Optional[Dict[str, Any]]:
     """验证 Cookie/Token 是否存活，并返回学生信息 + 全部选课批次列表。"""
-    stu_code = auth.student_code or fallback_student_code
-    if not stu_code:
-        return None
-    url = f"{BASE_URL}/student/{stu_code}.do?timestamp={int(time.time() * 1000)}"
-    try:
-        r = requests.get(url, headers=auth.build_headers(), timeout=timeout)
-        if r.status_code != 200 or "<html" in r.text.lower():
-            return None
-        j = r.json()
-        if str(j.get("code")) != "1" or not isinstance(j.get("data"), dict):
-            return None
-        data = j["data"]
-        auth.student_code = str(data.get("code") or stu_code)
-        auth.campus = str(data.get("campus") or auth.campus or "2")
-        auth.student_name = str(data.get("name") or "")
-        return data
-    except Exception:
-        return None
+    status, data, _reason = verify_student_status(auth, fallback_student_code, timeout=timeout)
+    return data if status == "ok" else None
 
 
 def get_valid_auth(
@@ -845,76 +1218,85 @@ def get_selectable_batches(student_data: Dict[str, Any]) -> List[Dict[str, Any]]
     return [b for b in batches if str(b.get("canSelect")) == "1"]
 
 
-def sync_server_time_offset(auth: AuthContext, samples: int = 3) -> Tuple[float, float]:
+def sync_server_time_offset(auth: Optional[AuthContext] = None, samples: int = 3) -> Tuple[float, float]:
     """
     校准服务器与本机的时间差。
     返回: (offset_sec, best_rtt_ms)
       其中 server_time ≈ time.time() + offset_sec
+    若全部采样均未获取到有效 server_ts，则抛 RuntimeError，绝不返回假绿灯。
     """
-    url = f"{BASE_URL}/student/{auth.student_code}.do"
-    headers = auth.build_headers()
-    s = requests.Session()
-    s.headers.update(headers)
+    if auth and auth.student_code:
+        url = f"{BASE_URL}/student/{auth.student_code}.do"
+        headers = auth.build_headers()
+    else:
+        url = JWXK_HOME
+        headers = {"user-agent": DEFAULT_UA}
 
-    best_rtt = 999.0
-    best_offset = 0.0
+    best_rtt: Optional[float] = None
+    best_offset: Optional[float] = None
 
-    # 先做一次暖机连接
-    try:
-        s.get(url, params={"timestamp": int(time.time() * 1000)}, timeout=5)
-    except Exception:
-        pass
+    with requests.Session() as s:
+        s.headers.update(headers)
 
-    for _ in range(samples):
-        t0 = time.time()
+        # 先做一次暖机连接
         try:
-            r = s.get(url, params={"timestamp": int(t0 * 1000)}, timeout=5)
-            t1 = time.time()
+            s.get(url, params={"timestamp": int(time.time() * 1000)}, timeout=5, allow_redirects=False)
         except Exception:
-            continue
-        rtt = t1 - t0
-        mid = (t0 + t1) / 2.0
+            pass
 
-        server_ts = None
-        date_hdr = r.headers.get("Date")
-        if date_hdr:
+        for _ in range(max(1, samples)):
+            t0 = time.time()
             try:
-                server_ts = email.utils.parsedate_to_datetime(date_hdr).timestamp()
+                r = s.get(url, params={"timestamp": int(t0 * 1000)}, timeout=5, allow_redirects=False)
+                t1 = time.time()
             except Exception:
-                pass
-        if server_ts is None:
-            try:
-                batches = (r.json().get("data") or {}).get("electiveBatchList") or []
-                if batches and batches[0].get("currentTime"):
-                    dt = datetime.strptime(batches[0]["currentTime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
-                    server_ts = dt.timestamp()
-            except Exception:
-                pass
+                continue
+            rtt = t1 - t0
+            mid = (t0 + t1) / 2.0
 
-        if server_ts is not None and rtt < best_rtt:
-            # HTTP Date 为整秒向下取整，+0.5s 期望修正误差可把单次采样误差压到 ±0.5s 内
-            best_rtt = rtt
-            best_offset = (server_ts + 0.5) - mid
+            server_ts = None
+            date_hdr = r.headers.get("Date")
+            if date_hdr:
+                try:
+                    server_ts = email.utils.parsedate_to_datetime(date_hdr).timestamp()
+                except Exception:
+                    pass
+            if server_ts is None:
+                try:
+                    batches = (r.json().get("data") or {}).get("electiveBatchList") or []
+                    if batches and batches[0].get("currentTime"):
+                        dt = datetime.strptime(batches[0]["currentTime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
+                        server_ts = dt.timestamp()
+                except Exception:
+                    pass
 
-    # 进一步抓一次整秒跳变（最多耗时 ~1.1s），可将对时精度提高到 ~50ms！
-    try:
-        r0 = s.get(url, params={"timestamp": int(time.time() * 1000)}, timeout=3)
-        d0 = r0.headers.get("Date")
-        if d0:
-            deadline = time.time() + 1.3
-            while time.time() < deadline:
-                ta = time.time()
-                ri = s.get(url, params={"timestamp": int(ta * 1000)}, timeout=3)
-                tb = time.time()
-                di = ri.headers.get("Date")
-                if di and di != d0:
-                    srv_ts = email.utils.parsedate_to_datetime(di).timestamp()
-                    best_offset = srv_ts - ((ta + tb) / 2.0)
-                    best_rtt = min(best_rtt, tb - ta)
-                    break
-                time.sleep(0.05)
-    except Exception:
-        pass
+            if server_ts is not None and (best_rtt is None or rtt < best_rtt):
+                # HTTP Date 为整秒向下取整，+0.5s 期望修正误差可把单次采样误差压到 ±0.5s 内
+                best_rtt = rtt
+                best_offset = (server_ts + 0.5) - mid
+
+        # 进一步抓一次整秒跳变（最多耗时 ~1.1s），可将对时精度提高到 ~50ms！
+        try:
+            r0 = s.get(url, params={"timestamp": int(time.time() * 1000)}, timeout=3, allow_redirects=False)
+            d0 = r0.headers.get("Date")
+            if d0:
+                deadline = time.time() + 1.3
+                while time.time() < deadline:
+                    ta = time.time()
+                    ri = s.get(url, params={"timestamp": int(ta * 1000)}, timeout=3, allow_redirects=False)
+                    tb = time.time()
+                    di = ri.headers.get("Date")
+                    if di and di != d0:
+                        srv_ts = email.utils.parsedate_to_datetime(di).timestamp()
+                        best_offset = srv_ts - ((ta + tb) / 2.0)
+                        best_rtt = (tb - ta) if best_rtt is None else min(best_rtt, tb - ta)
+                        break
+                    time.sleep(0.05)
+        except Exception:
+            pass
+
+    if best_rtt is None or best_offset is None:
+        raise RuntimeError("教务服务器对时失败：未获取到有效的服务端时间戳，请检查网络连通性")
 
     return best_offset, best_rtt * 1000.0
 
@@ -925,7 +1307,7 @@ def fetch_selected_courses(
     batch_type: str = "02",
     timeout: float = 8.0,
 ) -> List[Dict[str, Any]]:
-    """查询当前批次已选上的课程（正选用 courseResult.do，预选用 volunteerResult.do）。"""
+    """查询当前批次已选上的课程（正选用 courseResult.do，预选用 volunteerResult.do）。失败抛异常，绝不静默返回空列表。"""
     ep = "volunteerResult.do" if batch_type == "01" else "courseResult.do"
     url = f"{BASE_URL}/elective/{ep}"
     params = {
@@ -934,10 +1316,31 @@ def fetch_selected_courses(
         "timestamp": int(time.time() * 1000),
     }
     try:
-        r = requests.get(url, params=params, headers=auth.build_headers(batch_type), timeout=timeout)
+        r = requests.get(
+            url,
+            params=params,
+            headers=auth.build_headers(batch_type),
+            timeout=timeout,
+            allow_redirects=False,
+        )
+    except Exception as e:
+        raise RuntimeError(f"拉取官方已选课表网络异常: {e}") from e
+
+    if r.status_code in (301, 302, 303, 307, 308, 401, 403):
+        raise RuntimeError(f"拉取官方已选课表失败：登录态已失效 (HTTP {r.status_code})")
+    if r.status_code != 200:
+        raise RuntimeError(f"拉取官方已选课表失败 (HTTP {r.status_code})")
+
+    txt = r.text or ""
+    if "<html" in txt.lower() or "<!doctype html" in txt.lower():
+        raise RuntimeError("拉取官方已选课表失败：返回 HTML（可能登录已过期）")
+
+    try:
         j = r.json()
-        if str(j.get("code")) == "1":
-            return j.get("dataList") or []
-    except Exception:
-        pass
-    return []
+    except Exception as e:
+        raise RuntimeError(f"拉取官方已选课表失败：响应非 JSON ({e})") from e
+
+    if str(j.get("code")) != "1":
+        raise RuntimeError(f"拉取官方已选课表失败 (code={j.get('code')}): {j.get('msg') or '未知错误'}")
+
+    return j.get("dataList") or []

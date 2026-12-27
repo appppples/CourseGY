@@ -48,7 +48,7 @@ export function prepare(raw) {
   const examText=raw.exam_time || raw.examTime || ''
   const exams=[...examText.matchAll(/(\d{4}-\d\d-\d\d)\s+(\d+):(\d\d)\s*[-~至]\s*(\d+):(\d\d)/g)]
     .map(([,date,a,b,c,d])=>({date,from:a*60+(+b),to:c*60+(+d)}))
-  const name=raw.course_name, sport=/^体育[ⅠⅡⅢⅣIV一二三四1234（(]/.test(name)
+  const name=raw.course_name, sport=raw.teaching_class_type==='TYKC'||/^体育[ⅠⅡⅢⅣIV一二三四1234（(]/.test(name)
   const type=sport?'体育':raw.batch_type==='01'||raw.teaching_class_type==='XGXK'?'通选':
     raw.teaching_class_type==='QXKC'?'全校':'方案内'
   const short=slots.map(s=>`周${days[s.day]}${s.start}-${s.end}`).join('、')
@@ -80,9 +80,26 @@ export function stats(list) {
   const week=seq(7).map(i=>list.reduce((v,c)=>v|c.weekly[i],0))
   const work=week.slice(0,5)
   const free=work.map((x,i)=>x?'':'周'+days[i]).filter(Boolean)
+  // 按周次掩码精确判断单周内是否存在 4 节及以上连堂，避免不同周次课程合并误判
+  let long=0
+  for(let d=0;d<7;d++) {
+    const union=week[d]
+    if(!(union&(union>>1)&(union>>2)&(union>>3))) continue
+    const perWeek=new Map()
+    for(const c of list) {
+      for(const sl of c.slots) {
+        if(sl.day!==d) continue
+        const bits=((1<<(sl.end-sl.start+1))-1)<<(sl.start-1)
+        for(const w of sl.weeks) perWeek.set(w,(perWeek.get(w)||0)|bits)
+      }
+    }
+    for(const m of perWeek.values()) {
+      if(m&(m>>1)&(m>>2)&(m>>3)) { long++; break }
+    }
+  }
   return {early:week.filter(x=>x&1).length, late:week.filter(x=>x&3584).length, free,
     half:work.reduce((n,x)=>n+!(x&31)+!(x&480),0),
-    long:week.filter(x=>x&(x>>1)&(x>>2)&(x>>3)).length}
+    long}
 }
 export const starred=(c,stars)=>stars.includes(c.key)||stars.includes(c.teacher)
 export const blocked=(c,list)=>c.teacher.split(/[,，、/]/).some(t=>list.includes(t.trim())) || list.includes(c.teacher)
@@ -102,9 +119,10 @@ export function solve(courses, options) {
     if(depth===slots.length) {
       complete++
       const s=stats(chosen)
-      const costs=[s.early,s.late,(10-s.half-s.free.length)/2,s.long,
+      // half 已包含整天空闲的上下午两半天，不再叠加减去 free.length 避免重复计分超 100
+      const costs=[s.early,s.late,Math.max(0,10-s.half)/2,s.long,
         stars.length?chosen.filter(c=>!starred(c,stars)).length:0]
-      const score=100-costs.reduce((v,n,i)=>v+n*weights[i]/20,0)
+      const score=Math.min(100,100-costs.reduce((v,n,i)=>v+n*weights[i]/20,0))
       if(top.length===limit && score<=top.at(-1).score) return
       top.push({score,list:[...chosen],...s})
       top.sort((a,b)=>b.score-a.score)
@@ -122,18 +140,25 @@ export function solve(courses, options) {
   }
   if(slots.length && !issues(fixed).length && !fixed.some(c=>c.locks&locks)) visit(0,0n,sum(fixed))
   for(const result of top) {
-    result.score=Math.max(0,Math.round(result.score))
+    result.score=Math.min(100,Math.max(0,Math.round(result.score)))
     const occupied=[...result.list]
     result.groups=result.list.slice(fixed.length).map(c=>{
       const group=[c.id]
-      if(backups) for(const alt of pool) {
-        if(alt.key!==c.key || alt.id===c.id || alt.teacher===c.teacher ||
-          alt.credits!==c.credits ||
-          occupied.some(o=>o.key!==c.key && conflict(o,alt))) continue
-        if(group.some(id=>pool.find(x=>x.id===id).teacher===alt.teacher)) continue
-        occupied.push(alt)
-        group.push(alt.id)
-        if(group.length===3) break
+      if(backups) {
+        // 优先不同老师，但不跳过同一老师的其他时段教学班
+        const cands=pool.filter(alt=>
+          alt.key===c.key && alt.id!==c.id && alt.credits===c.credits &&
+          !occupied.some(o=>o.key!==c.key && conflict(o,alt))
+        ).sort((a,b)=>Number(a.teacher===c.teacher)-Number(b.teacher===c.teacher))
+        for(const alt of cands) {
+          if(group.some(id=>{
+            const x=pool.find(p=>p.id===id)
+            return x && x.teacher===alt.teacher && x.mask===alt.mask
+          })) continue
+          occupied.push(alt)
+          group.push(alt.id)
+          if(group.length===3) break
+        }
       }
       return group
     })

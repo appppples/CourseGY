@@ -11,12 +11,31 @@ async function test(){
     page.on('pageerror',e=>errors.push(e.message))
     page.on('console',msg=>{if(msg.type()==='error')errors.push(msg.text())})
     let state=null
+    const mockAuth={
+      connected:false,source:'none',cdp_port:9222,cdp_open:false,jnu_tab:false,
+      tab_title:'',has_curl_file:false,student_code:'',student_name:'',campus:'',
+      campus_name:'',college_name:'',token_preview:'',cookie_count:0,batches:[],
+      server_offset_ms:0,rtt_ms:null,clock_synced:false,last_verified_at:'',error:'',
+    }
     await page.route('**/*',async route=>{
       const req=route.request()
-      if(!req.url().startsWith(base)){errors.push(req.url());return route.abort()}
-      if(req.url()===base+'api/state'){
+      const url=req.url()
+      if(!url.startsWith(base)){errors.push(url);return route.abort()}
+      if(url===base+'api/state'){
         if(req.method()==='PUT')state=req.postDataJSON()
         return route.fulfill({contentType:'application/json',body:JSON.stringify(state)})
+      }
+      // 拦截所有可能触发外网教务探测的端点，全程纯本地 Mock
+      if(url===base+'api/auth/refresh'||url===base+'api/auth/status'){
+        return route.fulfill({contentType:'application/json',body:JSON.stringify(mockAuth)})
+      }
+      if(url===base+'api/time/sync'){
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({
+          ok:true,now:Date.now(),server_offset_ms:12,rtt_ms:18.5,clock_synced:true,server_time:'12:00:00.000',
+        })})
+      }
+      if(url.startsWith(base+'api/cloud/')||url===base+'api/diagnostics'){
+        return route.fulfill({contentType:'application/json',body:JSON.stringify({ok:true,live:false,capacities:{},checks:[],all_ok:true,checked_at:'12:00:00'})})
       }
       await route.continue()
     })
@@ -35,6 +54,9 @@ async function test(){
     await page.goto(base)
     console.log((await page.locator('body').innerText()).slice(0,200),errors)
     await page.waitForSelector('.lesson')
+    // 验证顶栏独立「校准教务时间」按钮可用
+    await click('syncTime')
+    await page.waitForFunction(()=>document.querySelector('#clock')?.textContent.includes('+0.01s'))
     await snap('planner')
     await page.locator('article').nth(1).hover()
     await page.waitForSelector('.ghost')
@@ -52,9 +74,12 @@ async function test(){
     await page.waitForFunction(()=>document.querySelector('.log')?.innerText.includes('彩排结束'),null,{timeout:10000})
     await snap('command')
     await click('nav',2)
+    // 动态挑选当前目录中的课程加入雷达，不硬编码班号
     for(let i=0;i<4;i++){
       await click('addWatch')
-      await click('radar',String([2627200750,2627201051,2627201730,2627208614][i]))
+      const firstWatchBtn=page.locator('#watchList [data-act="radar"]').first()
+      if(await firstWatchBtn.count()) await firstWatchBtn.click()
+      else { await click('close'); break }
     }
     await click('watch')
     await snap('radar')

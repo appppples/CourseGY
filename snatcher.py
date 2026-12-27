@@ -53,9 +53,16 @@ LOG_FILE = os.path.join(BASE_DIR, "snatch.log")
 
 VOLUNTEER_URL = f"{BASE_URL}/elective/volunteer.do"
 STATUS_URL = f"{BASE_URL}/elective/studentstatus.do"
-BATCH_OPEN_URL = f"{BASE_URL}/elective/batchisopen.do"
 
 console = Console()
+
+
+def _mask_token(tok: str) -> str:
+    if not tok:
+        return ""
+    if len(tok) <= 12:
+        return "***"
+    return f"{tok[:6]}...{tok[-4:]}"
 
 
 def setup_logger() -> logging.Logger:
@@ -194,9 +201,14 @@ def resolve_tasks(
 
         b_info = batch_by_code.get(bc) or default_batch or {}
         b_type = str(item.get("batch_type") or cat.get("batch_type") or b_info.get("typeCode") or "02")
-        b_begin = str(cat.get("batch_begin_time") or b_info.get("beginTime") or "")
-        if b_begin and (earliest_begin is None or b_begin < earliest_begin):
-            earliest_begin = b_begin
+        b_begin = str(cat.get("batch_begin_time") or b_info.get("beginTime") or "").strip()
+        if b_begin:
+            try:
+                datetime.strptime(b_begin, "%Y-%m-%d %H:%M:%S")
+                if earliest_begin is None or b_begin < earliest_begin:
+                    earliest_begin = b_begin
+            except ValueError:
+                pass
 
         # 确定 teachingClassType（优先级：手动指定 > catalog > curl course_type_hints > curl batch_hints > FANKC）
         tct = (
@@ -209,7 +221,7 @@ def resolve_tasks(
         if tct == "FLQXKC":
             tct = "QXKC"
 
-        campus = str(item.get("campus") or auth.campus or "2")
+        campus = str(item.get("campus") or cat.get("campus") or auth.campus or "2")
         group_name = str(item.get("group") or f"__single_{idx}_{name}")
         priority = int(item.get("priority", 1))
 
@@ -251,22 +263,23 @@ def classify_message(code: str, msg: str, mode: str) -> Tuple[str, str]:
     if code == "302" or any(k in ml for k in ("登录失效", "未登录", "请先登录", "token过期", "token失效", "expired", "重新登录")):
         return "auth_fail", f"认证失效({code}): {m}"
 
-    if any(k in m for k in ("已选", "已经选", "不能重复选", "重复选课", "该课程已选")):
-        return "already", f"已选过({code}): {m}"
-
     if code == "2" or any(k in m for k in ("未开始", "不在选课时间", "未到选课时间", "不在选课开放时间", "未开放", "选课未开放")):
         return "not_open", f"尚未开闸({code}): {m}"
 
     if any(k in m for k in ("上次提交", "未处理完", "正在处理", "请勿重复提交", "处理中")):
         return "busy", f"队列处理中({code}): {m}"
 
+    # 必须先于 already 判定满员与冲突/学分上限，避免“已选人数已满 / 与已选课程冲突 / 已选学分超限”误判为已选成功
     if any(k in m for k in ("已满", "满员", "容量已满", "人数已满", "无余量", "选课人数已满", "超出容量")):
         if mode == "leak":
             return "retry", f"已满-捡漏继续刷({code}): {m}"
         return "full", f"人数已满({code}): {m}"
 
-    if any(k in ml for k in ("冲突", "conflict", "学分", "超出上限", "不能选", "限制", "先修", "不满足", "不符合", "非本", "无权")):
+    if any(k in ml for k in ("冲突", "conflict", "学分", "上限", "超出上限", "不能选", "限制", "先修", "不满足", "不符合", "非本", "无权")):
         return "hard_fail", f"条件不符/冲突({code}): {m}"
+
+    if any(k in m for k in ("该课程已选", "您已选择该课程", "您已选该课程", "不能重复选课", "不能重复选", "重复选课", "已经选过", "已选该课程", "已选过该课", "已选此课")):
+        return "already", f"已选过({code}): {m}"
 
     if any(k in m for k in ("繁忙", "稍后", "超时", "拥挤", "限流", "异常")):
         return "retry", f"系统繁忙({code}): {m}"
@@ -322,9 +335,15 @@ class JnuSnatcher:
         self.dry_run = dry_run
         self.cdp_port = cdp_port
         self.server_offset = server_offset
-        self.gate_opened = False
+        self.gate_opened_by_batch: Dict[str, bool] = {}
         self.auth_dead = False
         self._last_cdp_refresh = 0.0
+
+    def is_gate_opened(self, batch_code: str) -> bool:
+        return bool(self.gate_opened_by_batch.get(batch_code, False))
+
+    def set_gate_opened(self, batch_code: str, opened: bool) -> None:
+        self.gate_opened_by_batch[batch_code] = opened
 
     def server_now(self) -> float:
         return time.time() + self.server_offset
@@ -345,20 +364,50 @@ class JnuSnatcher:
                 self.auth.cookie = new_auth.cookie
                 self.auth.token = new_auth.token
                 self.auth.referer = new_auth.referer
-                console.print(f"[bold green][+] Token 热刷新成功！新 Token: {self.auth.token[:12]}...[/]")
-                logger.info("Hot refreshed token via CDP: %s", self.auth.token)
+                masked = _mask_token(self.auth.token)
+                console.print(f"[bold green][+] Token 热刷新成功！新 Token: {masked}[/]")
+                logger.info("Hot refreshed token via CDP: %s", masked)
                 return True
         console.print("[bold red][X] 自动热刷新失败，请检查调试浏览器是否仍处于登录状态！[/]")
         return False
 
-    async def keep_alive_once(self, session: aiohttp.ClientSession) -> bool:
+    async def keep_alive_once(
+        self,
+        session: aiohttp.ClientSession,
+        timeout: float = 5.0,
+        allow_refresh: bool = True,
+    ) -> bool:
         url = f"{BASE_URL}/student/{self.auth.student_code}.do?timestamp={int(time.time() * 1000)}"
         try:
-            async with session.get(url, headers=self._headers_for(), timeout=aiohttp.ClientTimeout(total=5)) as resp:
+            async with session.get(
+                url,
+                headers=self._headers_for(),
+                timeout=aiohttp.ClientTimeout(total=timeout),
+                allow_redirects=False,
+            ) as resp:
                 txt = await resp.text()
-                if resp.status == 200 and '"code":"1"' in txt:
+                low = txt.lower()
+                if resp.status in (301, 302, 401, 403):
+                    return (await self.try_hot_refresh_auth()) if allow_refresh else False
+                if resp.status >= 500:
+                    logger.warning("Keep-alive transient HTTP %s", resp.status)
+                    return False
+                if "<html" in low or "<!doctype html" in low:
+                    if "统一身份认证" in txt or "cas" in low or "login" in low:
+                        return (await self.try_hot_refresh_auth()) if allow_refresh else False
+                    logger.warning("Keep-alive transient HTML response (HTTP %s)", resp.status)
+                    return False
+                try:
+                    j = json.loads(txt)
+                except Exception:
+                    logger.warning("Keep-alive non-JSON response (HTTP %s)", resp.status)
+                    return False
+                code = str(j.get("code", ""))
+                if resp.status == 200 and code == "1":
                     return True
-                return await self.try_hot_refresh_auth()
+                if code in ("302", "401", "403"):
+                    return (await self.try_hot_refresh_auth()) if allow_refresh else False
+                return False
         except Exception as e:
             logger.warning("Keep-alive error: %s", e)
             return False
@@ -388,11 +437,19 @@ class JnuSnatcher:
                 status_txt = "[green]会话正常[/]" if ok else "[red]保活异常[/]"
                 console.print(f"    [{datetime.now().strftime('%H:%M:%S')}] 保活心跳: {status_txt} (剩余 {int(rem)}s)")
 
-            # 开抢前 5 秒预热长连接 & 二次对时
+            # 开抢前 5 秒预热长连接（限制短超时，绝不因阻塞拖过开闸时刻）
             if not warmed and rem <= 5.0:
                 warmed = True
-                console.print(f"\n[*] [{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] 倒计时 5 秒：预热 HTTPS 长连接...")
-                await self.keep_alive_once(session)
+                if rem > 1.2:
+                    warm_timeout = min(1.8, max(0.4, rem - 0.8))
+                    console.print(f"\n[*] [{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] 倒计时 5 秒：预热 HTTPS 长连接...")
+                    try:
+                        await asyncio.wait_for(
+                            self.keep_alive_once(session, timeout=warm_timeout, allow_refresh=False),
+                            timeout=warm_timeout + 0.2,
+                        )
+                    except Exception:
+                        pass
 
             if rem > 5.0:
                 print(
@@ -427,10 +484,22 @@ class JnuSnatcher:
                     data={"studentCode": self.auth.student_code},
                     headers=self._headers_for(batch_type),
                     timeout=aiohttp.ClientTimeout(total=cfg.REQUEST_TIMEOUT),
+                    allow_redirects=False,
                 ) as resp:
                     txt = await resp.text()
-                    if "<html" in txt.lower():
-                        return "auth_fail", "studentstatus 返回 HTML"
+                    low = txt.lower()
+                    if resp.status in (301, 302, 401, 403):
+                        return "auth_fail", f"studentstatus HTTP {resp.status} 登录重定向"
+                    if "<html" in low or "<!doctype html" in low:
+                        if "统一身份认证" in txt or "cas" in low or "login" in low:
+                            return "auth_fail", f"studentstatus HTTP {resp.status} 返回登录页"
+                        logger.warning("studentstatus HTTP %s transient HTML, retrying...", resp.status)
+                        await asyncio.sleep(cfg.STATUS_POLL_INTERVAL)
+                        continue
+                    if resp.status >= 500:
+                        logger.warning("studentstatus HTTP %s, retrying...", resp.status)
+                        await asyncio.sleep(cfg.STATUS_POLL_INTERVAL)
+                        continue
                     j = json.loads(txt)
                     code = str(j.get("code", ""))
                     msg = str(j.get("msg") or "")
@@ -495,7 +564,7 @@ class JnuSnatcher:
 
         # 情况 1：volunteer.do 返回 code == "1" -> 进入了服务端异步处理队列，必须查 studentstatus.do 确认！
         if code == "1":
-            self.gate_opened = True
+            self.set_gate_opened(task.batch_code, True)
             p_code, p_msg = await self.poll_student_status(session, task.batch_type)
             task.elapsed_ms = (time.perf_counter() - t0) * 1000
             logger.info("[%s] studentstatus.do code=%s msg=%s (%.0fms)", task.name, p_code, p_msg, task.elapsed_ms)
@@ -520,7 +589,7 @@ class JnuSnatcher:
         kind, reason = classify_message(code, msg, self.mode)
 
         if kind == "already":
-            self.gate_opened = True
+            self.set_gate_opened(task.batch_code, True)
             return "success", reason
         if kind == "auth_fail":
             return "auth_fail", reason
@@ -531,7 +600,7 @@ class JnuSnatcher:
             await self.poll_student_status(session, task.batch_type)
             return "retry", reason
         if kind in ("full", "hard_fail"):
-            self.gate_opened = True
+            self.set_gate_opened(task.batch_code, True)
             return "fail", reason
         return "retry", reason
 
@@ -544,27 +613,55 @@ class JnuSnatcher:
             elif self.dry_run:
                 console.print("\n[bold cyan][DRY-RUN] 跳过长时间倒计时，直接演练发包流程（不真实提交）...[/]")
 
-            # 2. 主调度循环：严格遵守单账号串行队列特性，按组顺序依次高速突刺，绝不互相撞锁！
+            # 2. 主调度循环：严格遵守单账号串行队列特性，按批次独立维护开闸状态，绝不互相撞锁或死循环！
             max_rounds = 1 if self.dry_run else (999999 if self.mode == "leak" else 80)
+            max_not_open_probes = 120
+            max_not_open_sec = 30.0
+            not_open_counts: Dict[str, int] = {}
+            not_open_since: Dict[str, float] = {}
+            closed_batches: set[str] = set()
             round_num = 0
+
+            def defer_batch(bc: str, reason: str):
+                closed_batches.add(bc)
+                for g in self.groups:
+                    t = g.current_task()
+                    if t is not None and t.batch_code == bc:
+                        for item in g.tasks:
+                            if item.status in ("pending", "running") and item.batch_code == bc:
+                                item.status = "fail"
+                                item.detail = reason
+                        if g.current_task() is None:
+                            g.done = True
 
             while round_num < max_rounds and not self.auth_dead:
                 active_groups = [g for g in self.groups if g.current_task() is not None]
                 if not active_groups:
                     break
 
-                # 开闸前阶段：只用最高优先级的第 1 门课探路，开闸瞬间第一时间抢下最重要的课！
-                if not self.gate_opened and not self.dry_run:
+                # 开闸前阶段：仅当首位活跃任务所属批次尚未开闸时用最高优先级的第 1 门课探路
+                first_task = active_groups[0].current_task()
+                assert first_task is not None
+                first_bc = first_task.batch_code
+                if not self.is_gate_opened(first_bc) and not self.dry_run:
                     probe_group = active_groups[0]
-                    probe_task = probe_group.current_task()
-                    assert probe_task is not None
+                    probe_task = first_task
                     outcome, detail = await self.submit_one_attempt(session, probe_task)
                     if outcome == "not_open":
+                        not_open_counts[first_bc] = not_open_counts.get(first_bc, 0) + 1
+                        not_open_since.setdefault(first_bc, time.monotonic())
                         if probe_task.attempts <= 3 or probe_task.attempts % 10 == 0:
                             console.print(
                                 f"  [dim][{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] "
                                 f"探路 [{probe_task.name}] 第{probe_task.attempts}次: {detail}[/]"
                             )
+                        if (
+                            not_open_counts[first_bc] >= max_not_open_probes
+                            or (time.monotonic() - not_open_since[first_bc]) >= max_not_open_sec
+                        ):
+                            console.print(f"  [yellow][!] 批次 {first_bc[:8]} 持续未开放，已延后退出探路[/]")
+                            defer_batch(first_bc, f"批次未开放(探路超限): {detail}")
+                            continue
                         await asyncio.sleep(cfg.PRE_PROBE_INTERVAL)
                         continue
                     elif outcome == "auth_fail":
@@ -579,9 +676,9 @@ class JnuSnatcher:
                         probe_group.mark_fail_and_advance(probe_task, detail)
                         console.print(f"[bold red]  [x] [{probe_task.name}] 失败切备选: {detail}[/]")
                     else:
-                        console.print(f"  [yellow][~] [{probe_task.name}] {detail}[/]")
-                        await asyncio.sleep(0.08)
-                    # 只要不是 not_open，说明已开闸或有响应，进入全列表冲刺！
+                        # retry（超时/502）不提前破闸，保持探路
+                        console.print(f"  [yellow][~] [{probe_task.name}] 探路重试: {detail}[/]")
+                        await asyncio.sleep(cfg.PRE_PROBE_INTERVAL)
                     continue
 
                 # 开闸后阶段：按优先级顺序遍历所有未完成组
@@ -592,6 +689,9 @@ class JnuSnatcher:
                         task = g.current_task()
                         if task is None:
                             break
+                        if task.batch_code in closed_batches:
+                            g.mark_fail_and_advance(task, "批次未开放(已延后)")
+                            continue
                         outcome, detail = await self.submit_one_attempt(session, task)
 
                         if outcome == "success":
@@ -605,7 +705,6 @@ class JnuSnatcher:
                             nxt = g.current_task()
                             nxt_tip = f" -> 立即切换备选 [{nxt.name}]" if nxt else " -> 本组无更多备选"
                             console.print(f"[bold red]  [x] [{task.name}] {detail}{nxt_tip}[/]")
-                            # 本组立刻紧接着尝试下一个备选！
                             continue
                         elif outcome == "auth_fail":
                             if await self.try_hot_refresh_auth():
@@ -613,7 +712,17 @@ class JnuSnatcher:
                             self.auth_dead = True
                             break
                         elif outcome == "not_open":
-                            self.gate_opened = False
+                            bc = task.batch_code
+                            self.set_gate_opened(bc, False)
+                            not_open_counts[bc] = not_open_counts.get(bc, 0) + 1
+                            not_open_since.setdefault(bc, time.monotonic())
+                            task.detail = detail
+                            # 多批次混合时若该批次持续未开放，及时延后避免拖死已开闸批次
+                            other_open = any(self.is_gate_opened(obc) for obc in self.gate_opened_by_batch if obc != bc)
+                            limit = 8 if other_open else max_not_open_probes
+                            if not_open_counts[bc] >= limit or (time.monotonic() - not_open_since[bc]) >= max_not_open_sec:
+                                console.print(f"  [yellow][!] 批次 {bc[:8]} 尚未开放，已标记延后[/]")
+                                defer_batch(bc, f"批次未开放(已延后): {detail}")
                             break
                         else:
                             # retry（如繁忙、捡漏满员、超时）-> 先去跑下一组，下一轮再重试本组
@@ -658,9 +767,13 @@ def main():
 
     # 2. 校准服务器时间
     console.print("[*] 正在校准教务服务器时间...")
-    server_offset, rtt_ms = sync_server_time_offset(auth)
-    srv_str = datetime.fromtimestamp(time.time() + server_offset, tz=CN_TZ).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-    console.print(f"[+] 服务器时间: [cyan]{srv_str}[/] | 相对本机偏差: {server_offset:+.3f}s | RTT: {rtt_ms:.0f}ms")
+    try:
+        server_offset, rtt_ms = sync_server_time_offset(auth)
+        srv_str = datetime.fromtimestamp(time.time() + server_offset, tz=CN_TZ).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        console.print(f"[+] 服务器时间: [cyan]{srv_str}[/] | 相对本机偏差: {server_offset:+.3f}s | RTT: {rtt_ms:.0f}ms")
+    except Exception as e:
+        server_offset = 0.0
+        console.print(f"[bold yellow][!] 教务服务器对时失败（暂使用本机时间）: {e}[/]")
 
     # 3. 解析课程列表 + 自动补全 batch_code / teachingClassType
     catalog = load_catalog()
@@ -680,11 +793,14 @@ def main():
             key = (t.batch_code, t.batch_type)
             if t.batch_code and key not in checked_batches:
                 checked_batches.add(key)
-                selected_list = fetch_selected_courses(auth, t.batch_code, t.batch_type)
-                for sc in selected_list:
-                    sid = str(sc.get("teachingClassID") or sc.get("teachingClassId") or "")
-                    if sid:
-                        already_ids.add(sid)
+                try:
+                    selected_list = fetch_selected_courses(auth, t.batch_code, t.batch_type)
+                    for sc in selected_list:
+                        sid = str(sc.get("teachingClassID") or sc.get("teachingClassId") or "")
+                        if sid:
+                            already_ids.add(sid)
+                except Exception as e:
+                    console.print(f"[yellow][!] 预查批次 {t.batch_code[:8]} 已选课表失败: {e}[/]")
 
     for g in groups:
         for t in g.tasks:
@@ -732,10 +848,13 @@ def main():
     if not args.dry_run:
         console.print("\n[*] 正在拉取教务系统官方最终选课结果进行二次核验...")
         for bc, bt in checked_batches:
-            res = fetch_selected_courses(auth, bc, bt)
-            console.print(f"  批次 {bc[:8]}... 当前官方已选 [bold green]{len(res)}[/] 门:")
-            for item in res:
-                console.print(f"    - {item.get('courseName', '?')} | {item.get('teacherName', '?')} | cid={item.get('teachingClassID', '?')}")
+            try:
+                res = fetch_selected_courses(auth, bc, bt)
+                console.print(f"  批次 {bc[:8]}... 当前官方已选 [bold green]{len(res)}[/] 门:")
+                for item in res:
+                    console.print(f"    - {item.get('courseName', '?')} | {item.get('teacherName', '?')} | cid={item.get('teachingClassID', '?')}")
+            except Exception as e:
+                console.print(f"  [yellow]批次 {bc[:8]}... 拉取官方课表失败: {e}[/]")
 
     console.print(f"\n[*] 详细日志已写入: {LOG_FILE}")
 

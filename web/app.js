@@ -1,4 +1,4 @@
-import {prepare,conflict,issues,solve,unique,escape as e,periods,defaults,setPeriods} from './scheduler.js'
+import {prepare,conflict,issues,solve,unique,escape as e,periods,defaults,setPeriods,blocked} from './scheduler.js'
 import {timetable,ghostMarkup} from './timetable.js'
 import {calendar,download,png} from './exporter.js'
 import {shell,planner,library,smart,command,radar,settings,results,diagList,tool,btn,chip} from './views.js'
@@ -11,15 +11,35 @@ const newRun=()=>({active:false,live:false,armed:false,log:[],steps:{}})
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
 let auth={connected:false,source:'none',cdp_open:false,clock_synced:false,server_offset_ms:0,rtt_ms:null}
 let diag=null
-let previewId=null, previewTimer=null, cdpWatchTimer=null
+let previewId=null, previewTimer=null
+let autoSnatchQueue=[]
 
 const plan=()=>s.plans[s.active]
 const fixed=()=>s.fixed.map(i=>by[i]).filter(Boolean)
-const primary=()=>plan().groups.map(g=>by[g[0]]).filter(c=>c && !fixed().some(x=>x.key===c.key))
+const primary=()=>plan().groups.map(g=>g.find(id=>by[id])).filter(Boolean).map(id=>by[id]).filter(c=>!fixed().some(x=>x.key===c.key))
 const list=()=>[...fixed(),...primary()]
-const batch=()=>data.batches.find(b=>b.code===s.batch)||data.batches[0]
+const batch=()=>data?.batches?.find(b=>b.code===s?.batch)||data?.batches?.[0]||{code:'',name:'暂无批次',type_code:'02',begin_time:''}
+const targetBatchFor=groups=>{
+  const firstCid=groups?.[0]?.find?.(id=>by?.[id])
+  const firstCourse=firstCid?by[firstCid]:null
+  if(firstCourse?.batch_code) {
+    const matched=data?.batches?.find(b=>b.code===firstCourse.batch_code)
+    if(matched) return matched
+  }
+  if(firstCourse?.batch_begin_time) {
+    return {code:firstCourse.batch_code||'',name:firstCourse.batch_name||'',type_code:firstCourse.batch_type||'02',begin_time:firstCourse.batch_begin_time}
+  }
+  return batch()
+}
+const activeQueueGroups=()=>{
+  const isGeneral=id=>by[id]?.batch_type==='01'
+  const gs=primary().map(c=>plan().groups.find(g=>g.includes(c.id))?.filter(id=>by[id])).filter(g=>g?.length)
+  if(s?.defer) gs.sort((a,b)=>Number(isGeneral(a[0]))-Number(isGeneral(b[0])))
+  return gs
+}
 const online=()=>ws?.readyState===1
-const context=()=>({s,data,all,by,page,ui,list:list(),plan:plan(),run,online:online(),offset,batch:batch(),watch,auth,diag})
+const context=()=>({s,data,all,by,page,ui,list:list(),plan:plan(),run,online:online(),offset,batch:batch(),
+  targetBatch:targetBatchFor(run.groups||activeQueueGroups()),watch,auth,diag})
 const toggle=(a,k)=>a.includes(k)?a.filter(x=>x!==k):[...a,k]
 const icons=()=>window.lucide?.createIcons()
 const effectiveOffsetMs=()=>auth?.clock_synced?(offset+(auth.server_offset_ms||0)):offset
@@ -57,11 +77,29 @@ async function sync() {
   const start=Date.now()
   const res=await api('clock')
   offset=Math.round(res.now-(Date.now()+start)/2)
+  auth.clock_synced=Boolean(res.clock_synced)
   if(res.clock_synced) {
-    auth.clock_synced=true
     auth.server_offset_ms=res.server_offset_ms
     auth.rtt_ms=res.rtt_ms
   }
+}
+
+async function syncServerClock() {
+  notify('正在与教务服务器校准时间...')
+  const start=Date.now()
+  const res=await postApi('time/sync',{})
+  if(res.now) offset=Math.round(res.now-(Date.now()+start)/2)
+  auth.clock_synced=Boolean(res.clock_synced)
+  auth.server_offset_ms=res.server_offset_ms||0
+  auth.rtt_ms=res.rtt_ms??null
+  render()
+  if(res.ok && res.clock_synced) {
+    const offSec=(res.server_offset_ms/1000)
+    notify(`教务对时成功：偏差 ${offSec>=0?'+':''}${offSec.toFixed(3)}s · RTT ${res.rtt_ms??'-'}ms`)
+  } else {
+    notify('教务对时失败：'+(res.error||'请检查网络连通性'))
+  }
+  return res
 }
 
 async function fetchAuthStatus(silent=true) {
@@ -77,51 +115,29 @@ async function refreshAuth(source='auto',reloadTab=false) {
   auth=st
   render()
   if(st.connected) {
-    notify(`认证成功：${st.student_name} (${st.source.toUpperCase()} · 对时 ${(st.server_offset_ms/1000).toFixed(2)}s)`)
+    const syncTip=st.clock_synced?`对时 ${(st.server_offset_ms/1000).toFixed(2)}s`:'未对时'
+    notify(`认证成功：${st.student_name} (${st.source.toUpperCase()} · ${syncTip})`)
   } else {
     notify('未获取到有效 Token：'+(st.error||'请先在调试浏览器中登录'))
   }
   return st
 }
 
-function startCdpLoginWatcher(autoConfirmBatch=true) {
-  clearInterval(cdpWatchTimer)
-  let tries=0
-  cdpWatchTimer=setInterval(async()=>{
-    tries++
-    if(tries>120){clearInterval(cdpWatchTimer);return}
-    try {
-      if(autoConfirmBatch) {
-        const aRes=await postApi('auth/assist-login',{cdp_port:+(s?.cdpPort||9222),preferred_batch:'专业课选课轮次'})
-        if(aRes.stage==='captcha_required' && tries%6===1) notify(aRes.message)
-        if(aRes.stage==='confirmed_batch') notify(aRes.message)
-        if(aRes.auth?.connected && (aRes.stage==='already_in_course_page' || aRes.stage==='confirmed_batch')) {
-          clearInterval(cdpWatchTimer)
-          auth=aRes.auth
-          render()
-          notify(`已自动进入选课并捕获登录态：${auth.student_name} (${auth.student_code})！`)
-          return
-        }
-      }
-      const st=await postApi('auth/refresh',{source:'cdp',cdp_port:+(s?.cdpPort||9222)})
-      if(st.connected) {
-        clearInterval(cdpWatchTimer)
-        auth=st
-        render()
-        notify(`已自动捕获登录态：${st.student_name} (${st.student_code})！`)
-      }
-    } catch {}
-  },1800)
-}
-
 function tick() {
   if(!s)return
   const eff=effectiveOffsetMs()
   if($('#clock')) {
-    const tag=auth?.clock_synced?`${(auth.server_offset_ms/1000)>=0?'+':''}${(auth.server_offset_ms/1000).toFixed(2)}s`:`${offset>=0?'+':''}${offset}ms`
+    const tag=auth?.clock_synced?`${(auth.server_offset_ms/1000)>=0?'+':''}${(auth.server_offset_ms/1000).toFixed(2)}s`:`未对时`
     $('#clock').textContent=`${time()} (${tag})`
   }
-  const ms=Math.max(0,Date.parse(batch().begin_time.replace(' ','T')+'+08:00')-Date.now()-eff)
+  const tb=targetBatchFor(run.groups||activeQueueGroups())
+  const beginStr=tb?.begin_time||''
+  const parsedMs=beginStr?Date.parse(beginStr.replace(' ','T')+'+08:00'):NaN
+  if(!Number.isFinite(parsedMs)) {
+    if($('#countdown')) $('#countdown').textContent='--:--:--.---'
+    return
+  }
+  const ms=Math.max(0,parsedMs-Date.now()-eff)
   if($('#countdown'))$('#countdown').textContent=[Math.floor(ms/3600000),Math.floor(ms/60000)%60,Math.floor(ms/1000)%60]
     .map(n=>String(n).padStart(2,'0')).join(':')+'.'+String(ms%1000).padStart(3,'0')
   if(run.armed && !run.live && ms===0) {run.armed=false;sendRehearse()}
@@ -147,6 +163,33 @@ function connect() {
       notify(m.message)
       return
     }
+    if(m.type==='auth_recovered') {
+      if(m.auth) { auth=m.auth; render() }
+      notify(m.message)
+      return
+    }
+    if(m.type==='auth_dropped') {
+      if(m.auth) { auth=m.auth; render() }
+      notify(m.message)
+      if(s.notify && window.Notification?.permission==='granted') {
+        new Notification('暨大选课工作台 · 登录已掉线',{body:'已自动置顶调试浏览器，请划一下滑块恢复登录'})
+      }
+      if(s.sound) {
+        enableSound()
+        if(audio) {
+          for(const [delay,freq] of [[0,660],[0.18,880],[0.36,660]]) {
+            const osc=audio.createOscillator(),gain=audio.createGain()
+            osc.frequency.value=freq
+            gain.gain.setValueAtTime(.14,audio.currentTime+delay)
+            gain.gain.exponentialRampToValueAtTime(.001,audio.currentTime+delay+.16)
+            osc.connect(gain).connect(audio.destination)
+            osc.start(audio.currentTime+delay)
+            osc.stop(audio.currentTime+delay+.17)
+          }
+        }
+      }
+      return
+    }
     if(m.type==='step') {
       run.steps[m.group]=m
       run.log.unshift(`${time()}  ${m.cid}  P${m.rank} ${m.phase}${m.detail?' · '+m.detail:''}`)
@@ -163,6 +206,20 @@ function connect() {
       run.active=run.armed=false
       run.log.unshift(`${time()}  `+(m.type==='done'?`${m.live?'实操':'彩排'}结束 · ${m.ms} ms`:m.message||'任务已停止'))
       if(m.type==='error') notify(m.message||'执行出错')
+      // 若捡漏自动秒抢队列中仍有待抢课程，顺序依次提交下一门（绝不丢失同轮多门放余量）
+      if(m.type==='done' && autoSnatchQueue.length && watch.on && s.autoSnatch && auth.connected && online()) {
+        while(autoSnatchQueue.length) {
+          const nextCid=autoSnatchQueue.shift()
+          const nextCourse=by[nextCid]
+          if(!nextCourse) continue
+          const alreadyGot=s.fixed.some(fid=>by[fid]?.key===nextCourse.key)
+          if(alreadyGot) continue
+          history(`[自动秒抢] 队列顺延提交：${nextCourse.name} · ${nextCourse.teacher}`)
+          save()
+          executeLive({mode:'liveSingle',groups:[[nextCid]]})
+          break
+        }
+      }
     }
     run.log.splice(160)
     if(page===1)render()
@@ -176,7 +233,7 @@ function sendRehearse() {
 
 function prepareGroups(mode) {
   const isGeneral=id=>by[id]?.batch_type==='01'
-  let groups=primary().map(c=>plan().groups.find(g=>g[0]===c.id)).filter(Boolean)
+  let groups=primary().map(c=>plan().groups.find(g=>g.includes(c.id))?.filter(id=>by[id])).filter(g=>g?.length)
   if(mode==='generalRun'||mode==='liveGeneral') groups=groups.filter(g=>isGeneral(g[0]))
   if(!groups.length){notify('当前没有可提交的课程');return null}
   if(issues(list()).length){review();return null}
@@ -184,19 +241,36 @@ function prepareGroups(mode) {
   return groups
 }
 
+function findBackupConflicts(groups) {
+  const bad=[]
+  for(const g of groups) {
+    for(const id of g.slice(1)) {
+      const c=by[id]
+      if(!c) continue
+      const reasons=issues([...list().filter(x=>x.key!==c.key),c])
+      if(reasons.length) bad.push({c,reasons})
+    }
+  }
+  return bad
+}
+
 function startDry(mode) {
   if(run.active)return notify('已有任务正在运行')
   if(!online())return notify('本地服务离线')
   let groups=prepareGroups(mode)
   if(!groups)return
+  const badBackups=findBackupConflicts(groups)
   const chosen=[...fixed()]
   groups=groups.map(g=>{
     const keep=g.filter(id=>!issues([...list().filter(c=>c.key!==by[id].key),by[id]]).length &&
       !chosen.some(c=>c.key!==by[id].key&&conflict(c,by[id])))
     chosen.push(...keep.map(i=>by[i]))
     return keep
-  })
+  }).filter(g=>g.length)
   run={...newRun(),groups,active:true,live:false,armed:mode==='arm'}
+  if(badBackups.length) {
+    run.log.push(`${time()}  ⚠ 彩排已自动跳过 ${badBackups.length} 个存在冲突的备选班：${badBackups.map(x=>x.c.name+'('+x.c.teacher+')').join('、')}`)
+  }
   run.log.push(time()+(run.armed?'  倒计时待命 · Dry-Run 彩排':'  开始 Dry-Run 彩排'))
   if(!run.armed)sendRehearse()
   page=1
@@ -212,35 +286,47 @@ function askConfirmLive(mode,singleId=null) {
   }
   const groups=singleId?[[singleId]]:prepareGroups(mode)
   if(!groups)return
+  const tb=targetBatchFor(groups)
+  const beginTime=tb?.begin_time||''
+  const batchTimes=unique(groups.map(g=>targetBatchFor([g])?.begin_time).filter(Boolean))
+  const badBackups=singleId?[]:findBackupConflicts(groups)
   const titleMap={
     liveArm:'确认启动【实操倒计时待命】',
     liveNow:'确认启动【立即实操开抢】',
     liveGeneral:'确认启动【实操提交通选预选】',
     liveSingle:'确认【实操秒抢单门课程】',
   }
+  const clockDesc=auth.clock_synced
+    ? `已校准教务时间（偏差 ${(auth.server_offset_ms/1000)>=0?'+':''}${(auth.server_offset_ms/1000).toFixed(3)}s）`
+    : '当前未完成教务对时（暂按本机时间，强烈建议先点「校准时间」）'
   const desc=mode==='liveArm'
-    ? `将按校准后的教务服务器时间（偏差 ${(auth.server_offset_ms/1000).toFixed(3)}s）倒计时至 ${batch().begin_time}，期间每 45s 自动保活，提前 ${s.preFireSec??0.4}s 发起真实 volunteer.do → studentstatus.do 抢课。`
+    ? `将按${clockDesc}倒计时至 ${beginTime||'当前批次开抢时间'}，期间每 45s 自动保活，提前 ${s.preFireSec??0.4}s 发起真实 volunteer.do → studentstatus.do 抢课。`
     : '将立即向教务系统 volunteer.do 发起真实选课请求，并通过 studentstatus.do 确认结果。'
-  window.__pendingLive={mode,groups}
+  window.__pendingLive={mode,groups,beginTime}
   show(titleMap[mode]||'确认实操抢课',`<div class="stack">
     <p>${e(desc)}</p>
     <div class="flow">
       ${chip(`账号：${auth.student_name} (${auth.student_code})`,0)}
       ${chip(`共 ${groups.length} 组课程`,2)}
+      ${!auth.clock_synced?chip('未对时 · 建议先校准时间',4):chip(`目标批次：${tb?.name||tb?.code||'默认'}`,0)}
+      ${batchTimes.length>1?chip(`队列含 ${batchTimes.length} 个不同开抢批次，将按批次独立探路`,1):''}
+      ${badBackups.length?chip(`注意：含 ${badBackups.length} 个存在时间冲突的备选班`,4):''}
       ${chip('安全护栏：绝不自动退课',1)}
     </div>
     <small>队列顺序：${e(groups.map(g=>by[g[0]]?.name||g[0]).join(' → '))}</small>
     <div class="flow">
+      ${!auth.clock_synced?btn('syncTime','先校准时间','','tone3'):''}
       ${btn('close','取消','','tone5')}
       ${btn('confirmLive','确认启动实操','','primary')}
     </div>
   </div>`)
 }
 
-function executeLive({mode,groups}) {
+function executeLive({mode,groups,beginTime}) {
   const modeMap={liveArm:'live_arm',liveNow:'live_now',liveGeneral:'live_general',liveSingle:'live_single'}
+  const effBegin=beginTime??targetBatchFor(groups)?.begin_time??''
   run={...newRun(),groups,active:true,live:true,armed:mode==='liveArm'}
-  run.log.push(`${time()}  [LIVE] 启动真实抢课引擎 (${modeMap[mode]})`)
+  run.log.push(`${time()}  [LIVE] 启动真实抢课引擎 (${modeMap[mode]}${mode==='liveArm'&&effBegin?' · 目标 '+effBegin:''})`)
   ws.send(JSON.stringify({
     type:'snatch',
     confirm_live:true,
@@ -248,7 +334,7 @@ function executeLive({mode,groups}) {
     wishes:s.wishes||{},
     options:{
       mode:modeMap[mode]||'live_now',
-      begin_time:batch().begin_time,
+      begin_time:effBegin,
       pre_fire_sec:+(s.preFireSec??0.4),
       pre_probe_ms:+(s.preProbeMs??120),
       poll_ms:+(s.pollMs??60),
@@ -264,20 +350,54 @@ function indexCourses() {
   all=Object.values({...data.courses,...s.extra}).map(prepare)
   by=Object.fromEntries(all.map(c=>[c.id,c]))
 }
+function findMissingIds() {
+  const ids=[...s.fixed,...s.radar,...s.plans.flatMap(p=>p.groups.flat())]
+  return unique(ids.filter(id=>!by[id]))
+}
+function showMissingModal(missing) {
+  show('发现本地目录缺失的历史班号',`<div class="stack">
+    <p>当前课程目录中缺少 ${missing.length} 个历史方案/已选/雷达中记录的教学班，已自动隔离以防工作台异常锁死。</p>
+    <small>缺失班号：${e(missing.slice(0,12).join('、'))}${missing.length>12?' 等':''}</small>
+    <div class="flow">
+      ${btn('cleanMissing','一键清理缺失班号','','primary')}
+      ${btn('openCloudScan','重新云端抓课','','tone0')}
+      ${btn('close','暂不处理','','tone5')}
+    </div>
+  </div>`)
+}
+function cleanMissingIds() {
+  s.fixed=s.fixed.filter(id=>by[id])
+  s.radar=s.radar.filter(id=>by[id])
+  for(const p of s.plans) {
+    p.groups=p.groups.map(g=>g.filter(id=>by[id])).filter(g=>g.length)
+  }
+  dialog.close()
+  commit(true)
+  notify('已清理全部缺失班号')
+}
+function syncValidBatch() {
+  const batches=data?.batches||[]
+  if(!batches.length) return false
+  if(!batches.some(b=>b.code===s.batch)) {
+    s.batch=(batches.find(b=>b.type_code==='02')||batches[0]).code
+    return true
+  }
+  return false
+}
 function initial() {
   const groups=new Map()
-  for(const id of data.reference) {
+  for(const id of data.reference||[]) {
     const c=data.courses[id]
     if(!c)continue
     if(!groups.has(c.course_number))groups.set(c.course_number,[])
     groups.get(c.course_number).push(id)
   }
   return {version:1,plans:[{name:'参考方案',groups:[...groups.values()].map(a=>a.slice(0,3))}],active:0,
-    seed:0,theme:0,density:0,batch:(data.batches.find(b=>b.type_code==='02')||data.batches[0]).code,
+    seed:0,theme:0,density:0,batch:(data.batches?.find(b=>b.type_code==='02')||data.batches?.[0])?.code||'',
     stars:[],banned:[],notes:{},fixed:[],wishes:{},extra:{},history:[],radar:[],interval:4,
-    delay:350,notify:false,sound:true,defer:true,autoSnatch:false,cdpPort:9222,
+    delay:350,notify:false,sound:true,defer:true,autoSnatch:false,sessionGuard:true,afterLoginBrowser:'minimize',keepAliveSec:40,cdpPort:9222,
     preFireSec:0.4,preProbeMs:120,pollMs:60,timeoutSec:6,
-    browser:data.browsers[0]||'',monday:''}
+    browser:data.browsers?.[0]||'',monday:''}
 }
 function validate(p) {
   if(typeof p?.name!=='string'|| !Array.isArray(p.groups) || p.groups.length>100)throw Error('方案格式不正确')
@@ -416,6 +536,8 @@ function openConnectionModal() {
     <div class="flow">
       ${btn('launchCdp','一键唤起调试浏览器','','primary')}
       ${btn('assistLogin','自动点登录 / 进专业课轮次','','tone0')}
+      ${btn('bringFront','置顶调试浏览器','','tone5')}
+      ${a.cdp_open?btn('closeBrowser','关闭调试浏览器','','tone4'):''}
       ${btn('refreshCdp','立即自动抓 Token','','tone0')}
       ${btn('reloadCdp','刷新页面续签 Token','','tone1')}
     </div>
@@ -477,12 +599,14 @@ async function runDiagnostics(openModal=false) {
 
 function detail(c) {
   const star=(k,name)=>btn('star',(s.stars.includes(k)?'★ ':'☆ ')+name,k,'tone1')
+  const isBanned=blocked(c,s.banned)
   show(e(c.name),`<div class="stack details">
     <div class="flow">${chip(e(c.teacher))}${chip(c.credits+' 学分',1)}${chip(e(c.nature),2)}${chip(e(c.teaching_class_type),3)}</div>
     <small>课号 ${e(c.key)} · 教学班 ${c.id}</small><div>${e(c.time_place)}</div>
     <div>考试 ${e(c.examText||'未提供')}</div><small>${e(c.batch_name)} · ${e(c.batch_type)}<br>${e(c.batch_code)}</small>
     ${c.can_select==='0'?chip('目录标记不可选，请核对资格',4):''}
-    <div class="flow">${star(c.key,'课程')}${star(c.teacher,'教师')}${btn('ban',s.banned.includes(c.teacher)?'取消屏蔽':'屏蔽教师',c.id,'tone4')}</div>
+    ${c.has_test?chip('含绑定实验班，选课前请核实实验班号',1):''}
+    <div class="flow">${star(c.key,'课程')}${star(c.teacher,'教师')}${btn('ban',isBanned?'取消屏蔽':'屏蔽教师',c.id,'tone4')}</div>
     <textarea maxlength="500" data-note="${c.id}" placeholder="本地备注">${e(s.notes[c.id])}</textarea>
     <div class="flow">${btn('first','设为首选',c.id,'primary')}${btn('backup','加入备选',c.id,'tone0')}
       ${btn('radar',s.radar.includes(c.id)?'移出雷达':'加入雷达',c.id,'tone2')}
@@ -568,21 +692,25 @@ function alertSeat(c,left) {
 
 async function refresh(auto=false) {
   const latest=await api('catalog'),previous=by
-  if([...s.radar,...s.fixed,...s.plans.flatMap(p=>p.groups.flat())].some(id=>!latest.courses[id]&&!s.extra[id]))
-    throw Error('新目录缺少方案中的教学班，已保留旧视图')
   data=latest
   watch.updated=latest.updated
   indexCourses()
+  const batchCorrected=syncValidBatch()
   for(const id of s.radar) {
-    const c=by[id],old=previous[id].capacity-previous[id].selected,left=c.capacity-c.selected
+    const c=by[id], prev=previous?.[id]
+    if(!c||!prev) continue
+    const old=(+prev.capacity||0)-(+prev.selected||0),left=(+c.capacity||0)-(+c.selected||0)
     if(left!==old) {
       history(`${c.name} · ${c.teacher} 余量 ${old} → ${left}`)
       if(left>0&&old<=0)alertSeat(c,left)
       save()
     }
   }
+  if(batchCorrected) save()
+  const missing=findMissingIds()
   if(!auto||page===2)render()
-  if(!auto)notify('本地目录已刷新')
+  if(!auto && missing.length) showMissingModal(missing)
+  else if(!auto) notify('本地目录已刷新')
 }
 
 async function probeRadarOnce(auto=false) {
@@ -590,11 +718,19 @@ async function probeRadarOnce(auto=false) {
     if(!auto) notify('请先添加要蹲守的课程')
     return
   }
+  if(!auto && s.sound) enableSound()
   if(auth.connected) {
     const res=await postApi('cloud/capacities',{class_ids:s.radar})
+    if(res.auth_expired) {
+      auth.connected=false
+      render()
+      notify(res.error||'云端余量探测发现登录态已失效，请重新认证')
+      if(!res.ok) return
+    }
     if(res.ok && res.live) {
       watch.updated=res.checked_at
       let changed=false
+      const triggered=[]
       for(const [cid,cap] of Object.entries(res.capacities||{})) {
         const c=by[cid]
         if(!c)continue
@@ -610,10 +746,24 @@ async function probeRadarOnce(auto=false) {
           if(newLeft>0 && oldLeft<=0) {
             alertSeat(c,newLeft)
             const hasSameFixed=s.fixed.some(fid=>by[fid]?.key===c.key)
-            if(s.autoSnatch && !hasSameFixed && !run.active && online()) {
-              history(`[自动秒抢] 触发实操提交：${c.name} · ${c.teacher}`)
-              executeLive({mode:'liveSingle',groups:[[cid]]})
+            // 仅在巡航中(auto && watch.on)且勾选 autoSnatch 时自动秒抢；手动点「立即探测」不无确认提交
+            if(auto && watch.on && s.autoSnatch && !hasSameFixed && online()) {
+              triggered.push(cid)
             }
+          }
+        }
+      }
+      if(triggered.length) {
+        for(const cid of triggered) {
+          if(!autoSnatchQueue.includes(cid)) autoSnatchQueue.push(cid)
+        }
+        if(!run.active && autoSnatchQueue.length) {
+          const firstCid=autoSnatchQueue.shift()
+          const c=by[firstCid]
+          if(c) {
+            changed=true
+            history(`[自动秒抢] 触发实操提交：${c.name} · ${c.teacher}${autoSnatchQueue.length?`（队列待提交 +${autoSnatchQueue.length}）`:''}`)
+            executeLive({mode:'liveSingle',groups:[[firstCid]]})
           }
         }
       }
@@ -701,6 +851,18 @@ document.addEventListener('click',async ev=>{
         notify(res.message||'已开启极速接力监听')
         return
       }
+      case 'bringFront':{
+        const res=await postApi('auth/bring-front',{cdp_port:+(s.cdpPort||9222)})
+        dialog.close()
+        return notify(res.ok?'已将调试浏览器置顶到最前面':'未找到正在运行的调试浏览器窗口')
+      }
+      case 'closeBrowser':{
+        const res=await postApi('auth/close-browser',{cdp_port:+(s.cdpPort||9222)})
+        if(res.auth) auth=res.auth
+        dialog.close()
+        render()
+        return notify(res.ok?'已优雅关闭调试浏览器（会话仍持续后台保活）':'未找到运行中的调试浏览器')
+      }
       case 'refreshCdp':dialog.close();return await refreshAuth('cdp',false)
       case 'reloadCdp':dialog.close();return await refreshAuth('cdp',true)
       case 'openCurl':return openCurlModal()
@@ -710,7 +872,8 @@ document.addEventListener('click',async ev=>{
         auth=st
         dialog.close()
         render()
-        return notify(st.connected?`cURL 认证成功：${st.student_name} (${st.student_code})`:'cURL 验证失败：'+(st.error||'格式或登录态无效'))
+        const ok=st.import_ok!==false && st.connected
+        return notify(ok?`cURL 认证成功：${st.student_name} (${st.student_code})`:'cURL 验证失败：'+(st.error||'格式或登录态无效'))
       }
       case 'openCloudScan':return openCloudScanModal()
       case 'scanNormal':case 'scanKeyword':{
@@ -721,6 +884,8 @@ document.addEventListener('click',async ev=>{
         const res=await postApi('cloud/scan',{keyword:kw,include_qxkc:false})
         await refresh(true)
         render()
+        const missing=findMissingIds()
+        if(missing.length) showMissingModal(missing)
         return notify(`云端抓课完成：本次获取 ${res.scanned_count} 班，目录共 ${res.total_catalog} 班`)
       }
       case 'syncSelected':{
@@ -728,16 +893,19 @@ document.addEventListener('click',async ev=>{
         notify('正在从教务系统拉取官方已选课表...')
         const res=await postApi('cloud/selected',{})
         const validIds=(res.class_ids||[]).filter(cid=>by[cid])
+        const missingCount=(res.missing_items||[]).length
         s.fixed=unique(validIds)
         save()
         render()
+        if(missingCount>0) {
+          return notify(`官方已选 ${res.items.length} 门（已匹配 ${validIds.length} 门，另有 ${missingCount} 门本地目录未收录，请先点击「云端抓课」）`)
+        }
         return notify(`官方课表同步完成：当前已选 ${res.items.length} 门`)
       }
       case 'runDiag':dialog.close();return await runDiagnostics(false)
-      case 'site':return window.open('https://jwxk.jnu.edu.cn/','_blank','noopener,noreferrer')
-      case 'sync':await sync();dialog.close();render();return notify('对时完成')
+      case 'syncTime':case 'sync':dialog.close();return await syncServerClock()
+      case 'cleanMissing':return cleanMissingIds()
       case 'reload':dialog.close();return await refresh()
-      case 'fixed':ui.tab=4;ui.q='';ui.cell='';ui.safe=ui.open=ui.star=false;ui.bundleToggle.clear();ui.expandAll=null;return go(0)
       case 'tab':ui.tab=+id;ui.cell='';ui.bundleToggle.clear();ui.expandAll=null;render();$('#library').scrollTop=0;return
       case 'starOnly':ui.star=!ui.star;return render()
       case 'toggleGroup':ui.grouped=!ui.grouped;ui.bundleToggle.clear();ui.expandAll=null;return render()
@@ -769,7 +937,15 @@ document.addEventListener('click',async ev=>{
         render();$('#library').scrollTop=0;return
       case 'detail':return detail(c)
       case 'star':s.stars=toggle(s.stars,id);commit();return detail(by[dialog.dataset.course])
-      case 'ban':s.banned=toggle(s.banned,c.teacher);break
+      case 'ban':{
+        const names=unique(c.teacher.split(/[,，、/]/).map(t=>t.trim()).filter(Boolean))
+        if(blocked(c,s.banned)) {
+          s.banned=s.banned.filter(t=>t!==c.teacher && !names.includes(t))
+        } else {
+          s.banned=unique([...s.banned,...(names.length?names:[c.teacher])])
+        }
+        break
+      }
       case 'unban':s.banned=toggle(s.banned,id);break
       case 'mark':
         if(!s.fixed.includes(id)&&fixed().some(x=>x.key===c.key))return notify('请先核对同课程已选标记')
@@ -814,9 +990,11 @@ document.addEventListener('click',async ev=>{
         dialog.close()
         if(window.__pendingLive){const pending=window.__pendingLive;window.__pendingLive=null;executeLive(pending)}
         return
-      case 'stop':if(online())ws.send(JSON.stringify({type:'stop'}));run.armed=false;return
+      case 'stop':autoSnatchQueue=[];if(online())ws.send(JSON.stringify({type:'stop'}));run.armed=false;return
       case 'miss':{
-        const missed=Object.values(run.steps).filter(m=>m.phase==='模拟未中'||m.phase==='实操未中').map(m=>m.cid)
+        const missed=Object.values(run.steps)
+          .filter(m=>m?.cid && by[m.cid] && m.phase && !m.phase.includes('成功') && m.phase!=='模拟确认' && m.phase!=='已选跳过')
+          .map(m=>m.cid)
         if(!missed.length)return notify('暂无未中课程')
         s.radar=unique([...s.radar,...missed]);page=2;break
       }
@@ -918,11 +1096,15 @@ async function init() {
   data=catalog
   watch.updated=data.updated
   s={...initial(),...stored}
+  if(!Array.isArray(s.plans)||!s.plans.length) s.plans=initial().plans
+  if(typeof s.active!=='number'||s.active<0||s.active>=s.plans.length) s.active=0
   if(s.periods)setPeriods(s.periods)
   indexCourses()
-  s.plans.forEach(validate)
-  if([...s.fixed,...s.radar].some(id=>!by[id]))throw Error('本地记录中有目录缺失的课程')
+  const batchFixed=syncValidBatch()
+  if(batchFixed) save()
   render(true)
+  const missing=findMissingIds()
+  if(missing.length) showMissingModal(missing)
   connect()
   // 启动后后台静默尝试一次自动认证检查（优先 CDP -> curl_input.txt）
   postApi('auth/refresh',{source:'auto',cdp_port:+(s.cdpPort||9222)}).then(st=>{

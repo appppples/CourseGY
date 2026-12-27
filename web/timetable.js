@@ -55,8 +55,9 @@ export function timetable(courses, ghost, filter, forceDays=0) {
 }
 
 export function miniature(list) {
-  return `<div class="mini"><i></i>${seq(5).map(d=>`<span>周${days[d]}</span>`).join('')}`+
-    ['上午','下午','晚上'].map((part,i)=>`<span>${part}</span>`+seq(5).map(d=>{
+  const n=list.some(c=>c.slots.some(s=>s.day>=5))?7:5
+  return `<div class="mini" style="grid-template-columns:36px repeat(${n},minmax(0,1fr))"><i></i>${seq(n).map(d=>`<span>周${days[d]}</span>`).join('')}`+
+    ['上午','下午','晚上'].map((part,i)=>`<span>${part}</span>`+seq(n).map(d=>{
       const items=list.filter(c=>c.slots.some(s=>s.day===d&&band(s.start)<=i&&band(s.end)>=i))
       return `<b title="${e(items.map(c=>c.name).join('、'))}" class="tone${items[0]?.tone??5}">${e(items[0]?.name.slice(0,4))}${items.length>1?'+':''}</b>`
     }).join('')).join('')+'</div>'

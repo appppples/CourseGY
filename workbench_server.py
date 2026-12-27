@@ -38,7 +38,6 @@ ASSETS = {
 VOLUNTEER_URL = f"{jnu_auth.BASE_URL}/elective/volunteer.do"
 STATUS_URL = f"{jnu_auth.BASE_URL}/elective/studentstatus.do"
 CAPACITY_URL = f"{jnu_auth.BASE_URL}/elective/teachingclass/capacity.do"
-BATCH_OPEN_URL = f"{jnu_auth.BASE_URL}/elective/batchisopen.do"
 
 logger = logging.getLogger("workbench_server")
 if not logger.handlers:
@@ -78,6 +77,31 @@ def read_catalog(path: Path) -> Dict[str, Any]:
         updated=data["updated_at"],
         campus=data.get("student", {}).get("campus_name", ""),
     )
+
+
+def load_merged_courses(catalog_path: Path, state_path: Path) -> Dict[str, Any]:
+    """加载主课程目录并合并 workbench_state.json 中的 extra 课程（主目录字段优先）。"""
+    merged: Dict[str, Any] = {}
+    if state_path.exists():
+        try:
+            st = json.loads(state_path.read_text("utf-8-sig"))
+            extra = st.get("extra") if isinstance(st, dict) else None
+            if isinstance(extra, dict):
+                for cid, c in extra.items():
+                    if isinstance(cid, str) and isinstance(c, dict):
+                        merged[cid] = c
+        except Exception:
+            pass
+    if catalog_path.exists():
+        merged.update(read_catalog(catalog_path)["courses"])
+    return merged
+
+
+def _first_not_none(d: Dict[str, Any], *keys: str):
+    for k in keys:
+        if k in d and d[k] is not None and d[k] != "":
+            return d[k]
+    return None
 
 
 def fallback_student_code() -> str:
@@ -147,6 +171,25 @@ class AuthManager:
         self.clock_synced: bool = False
         self.last_verified_at: str = ""
         self.last_error: str = ""
+        self.ever_connected: bool = False
+        self.drop_notified: bool = False
+        self.lock: asyncio.Lock = asyncio.Lock()
+
+    def verify_alive_status(self) -> tuple[str, str]:
+        """轻量心跳保活与存活检测（明确区分 ok / auth_fail / transient）。"""
+        if not self.auth:
+            return "auth_fail", "尚未认证"
+        status, stu, reason = jnu_auth.verify_student_status(self.auth, self.auth.student_code, timeout=6.0)
+        if status == "ok" and stu:
+            self.student_data = stu
+            self.last_verified_at = datetime.now().strftime("%H:%M:%S")
+            self.drop_notified = False
+            return "ok", ""
+        return status, reason
+
+    def verify_alive_fast(self) -> bool:
+        """兼容旧接口的布尔心跳检测。"""
+        return self.verify_alive_status()[0] == "ok"
 
     def _cdp_tab_summary(self, port: int) -> Dict[str, Any]:
         base, tabs = jnu_auth.list_cdp_tabs(port)
@@ -212,33 +255,57 @@ class AuthManager:
                 time.sleep(1.2)
 
         tried = []
+        cdp_open = False
         if source in ("auto", "cdp"):
-            cdp_auth = jnu_auth.try_extract_from_cdp(self.cdp_port)
+            cdp_open = jnu_auth.is_cdp_available(self.cdp_port)
+            cdp_auth = jnu_auth.try_extract_from_cdp(self.cdp_port) if cdp_open else None
             if cdp_auth:
-                stu = jnu_auth.verify_and_fetch_student(cdp_auth, fb_code)
-                if stu:
+                st_kind, stu, reason = jnu_auth.verify_student_status(cdp_auth, fb_code)
+                if st_kind == "ok" and stu:
                     self.auth = cdp_auth
                     self.student_data = stu
+                    self.ever_connected = True
+                    self.drop_notified = False
                     self.last_verified_at = datetime.now().strftime("%H:%M:%S")
                     self._try_sync_clock()
                     return self.status_dict()
-                tried.append("CDP Token 已失效")
+                tried.append(f"CDP Token 校验失败({reason})" if reason else "CDP Token 已失效")
             else:
-                tried.append("CDP 端口未打开或尚未登录选课页" if not jnu_auth.is_cdp_available(self.cdp_port) else "调试浏览器尚未进入选课页")
+                tried.append("CDP 端口未打开" if not cdp_open else "调试浏览器尚未进入选课页")
 
         if source in ("auto", "curl"):
             curl_auth = jnu_auth.parse_curl_file(str(self.curl_path))
             if curl_auth:
-                stu = jnu_auth.verify_and_fetch_student(curl_auth, fb_code)
-                if stu:
+                st_kind, stu, reason = jnu_auth.verify_student_status(curl_auth, fb_code)
+                if st_kind == "ok" and stu:
                     self.auth = curl_auth
                     self.student_data = stu
+                    self.ever_connected = True
+                    self.drop_notified = False
                     self.last_verified_at = datetime.now().strftime("%H:%M:%S")
                     self._try_sync_clock()
                     return self.status_dict()
-                tried.append("curl_input.txt 已过期")
+                tried.append(f"curl_input.txt 校验失败({reason})" if reason else "curl_input.txt 已过期")
             else:
                 tried.append("curl_input.txt 缺失或格式无效")
+
+        # 保护内存中已有登录态：若 CDP 关闭、cURL 不可用或单次网络抖动，先校验内存登录态，非明确 auth_fail 绝不误清空
+        if self.auth is not None:
+            st_kind, stu, reason = jnu_auth.verify_student_status(self.auth, fb_code)
+            if st_kind == "ok" and stu:
+                self.student_data = stu
+                self.ever_connected = True
+                self.drop_notified = False
+                self.last_verified_at = datetime.now().strftime("%H:%M:%S")
+                self._try_sync_clock()
+                res = self.status_dict()
+                if source == "cdp" and not cdp_open:
+                    res["error"] = "调试浏览器未运行，已保留当前有效登录态"
+                return res
+            if st_kind == "transient":
+                # 瞬时网络抖动/5xx：保留内存登录态并提示错误
+                self.last_error = f"网络波动({reason})，已保留当前内存登录态"
+                return self.status_dict()
 
         self.auth = None
         self.student_data = None
@@ -247,9 +314,39 @@ class AuthManager:
 
     def import_curl(self, curl_text: str) -> Dict[str, Any]:
         text = (curl_text or "").strip()
-        if text:
-            self.curl_path.write_text(text, encoding="utf-8")
-        return self.refresh(source="curl")
+        if not text:
+            return self.refresh(source="curl")
+
+        # 先解析并校验有效，再原子落盘覆盖 curl_input.txt，避免无效文本破坏原文件或清空有效登录态
+        parsed = jnu_auth.parse_curl_text(text)
+        if not parsed:
+            res = self.status_dict()
+            res["import_ok"] = False
+            res["error"] = "cURL 格式无效：未找到 jwxk.jnu.edu.cn 的 Cookie 或 Token（未覆盖原 curl_input.txt）"
+            return res
+
+        fb_code = fallback_student_code()
+        st_kind, stu, reason = jnu_auth.verify_student_status(parsed, fb_code)
+        if st_kind != "ok" or not stu:
+            res = self.status_dict()
+            res["import_ok"] = False
+            res["error"] = f"粘贴的 cURL 验证未通过({reason or '已过期或无效'})，未覆盖原 curl_input.txt"
+            return res
+
+        tmp = self.curl_path.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(self.curl_path)
+
+        self.auth = parsed
+        self.student_data = stu
+        self.ever_connected = True
+        self.drop_notified = False
+        self.last_error = ""
+        self.last_verified_at = datetime.now().strftime("%H:%M:%S")
+        self._try_sync_clock()
+        res = self.status_dict()
+        res["import_ok"] = True
+        return res
 
     def _try_sync_clock(self) -> None:
         if not self.auth:
@@ -260,7 +357,36 @@ class AuthManager:
             self.rtt_ms = rtt
             self.clock_synced = True
         except Exception:
-            pass
+            self.clock_synced = False
+
+    def sync_clock(self, samples: int = 3) -> Dict[str, Any]:
+        """独立轻量教务服务器对时接口逻辑。失败时绝不亮假绿灯。"""
+        try:
+            off, rtt = jnu_auth.sync_server_time_offset(self.auth, samples=samples)
+            self.server_offset_sec = off
+            self.rtt_ms = rtt
+            self.clock_synced = True
+            now_ms = time.time_ns() // 1_000_000
+            srv_str = datetime.fromtimestamp(time.time() + off, tz=jnu_auth.CN_TZ).strftime("%H:%M:%S.%f")[:-3]
+            return {
+                "ok": True,
+                "now": now_ms,
+                "server_offset_ms": round(off * 1000),
+                "rtt_ms": round(rtt, 1),
+                "clock_synced": True,
+                "server_time": srv_str,
+            }
+        except Exception as exc:
+            self.clock_synced = False
+            self.rtt_ms = None
+            return {
+                "ok": False,
+                "now": time.time_ns() // 1_000_000,
+                "server_offset_ms": round(self.server_offset_sec * 1000),
+                "rtt_ms": None,
+                "clock_synced": False,
+                "error": str(exc),
+            }
 
     def run_diagnostics(self, catalog_path: Path) -> Dict[str, Any]:
         checks: List[Dict[str, Any]] = []
@@ -351,6 +477,7 @@ class AuthManager:
                     "detail": f"服务器当前时间 {srv_str}（总校准耗时 {ms3} ms）",
                 })
             except Exception as e:
+                self.clock_synced = False
                 checks.append({
                     "id": "clock", "name": "教务服务器高精度对时",
                     "status": "warn", "latency_ms": None,
@@ -400,16 +527,20 @@ class AuthManager:
         try:
             cat = read_catalog(catalog_path)
             sel_count = None
+            sel_err = ""
             if self.auth and st["batches"]:
-                total_sel = 0
-                for b in st["batches"]:
-                    total_sel += len(jnu_auth.fetch_selected_courses(self.auth, b["code"], b["type_code"]))
-                sel_count = total_sel
+                try:
+                    total_sel = 0
+                    for b in st["batches"]:
+                        total_sel += len(jnu_auth.fetch_selected_courses(self.auth, b["code"], b["type_code"]))
+                    sel_count = total_sel
+                except Exception as se:
+                    sel_err = str(se)
             checks.append({
                 "id": "catalog", "name": "课程目录与官方已选同步",
-                "status": "ok", "latency_ms": None,
-                "summary": f"本地目录 {len(cat['courses'])} 班" + (f" · 官方已选 {sel_count} 门" if sel_count is not None else ""),
-                "detail": f"最近扫描：{cat['updated']} · 如需最新余量可点「云端抓课」",
+                "status": "warn" if sel_err else "ok", "latency_ms": None,
+                "summary": f"本地目录 {len(cat['courses'])} 班" + (f" · 官方已选 {sel_count} 门" if sel_count is not None else (" · 官方已选拉取失败" if sel_err else "")),
+                "detail": sel_err or f"最近扫描：{cat['updated']} · 如需最新余量可点「云端抓课」",
             })
         except Exception as e:
             checks.append({
@@ -457,13 +588,16 @@ async def run_live_snatch(
     安全红线：仅发 operationType="1" 选课请求，绝不调用退课接口。
     """
     if not auth_mgr.auth or not auth_mgr.student_data:
-        st = await asyncio.to_thread(auth_mgr.refresh, "auto")
+        async with auth_mgr.lock:
+            st = await asyncio.to_thread(auth_mgr.refresh, "auto")
         if not st["connected"]:
             await ws.send_json({"type": "error", "message": f"实操启动失败：尚未通过认证（{st['error']}）"})
             return
 
-    auth = auth_mgr.auth
-    assert auth is not None
+    def cur_auth() -> jnu_auth.AuthContext:
+        a = auth_mgr.auth
+        assert a is not None
+        return a
 
     mode = str(opts.get("mode") or "live_now")  # live_arm | live_now | live_general | live_single
     snatch_strategy = "leak" if opts.get("leak_mode") else "sprint"
@@ -473,6 +607,9 @@ async def run_live_snatch(
     req_timeout = max(2.0, float(opts.get("timeout_sec", 6.0)))
     keep_alive_sec = max(15.0, float(opts.get("keep_alive_sec", 45.0)))
     target_begin = str(opts.get("begin_time") or "")
+    test_class_ids = opts.get("test_class_ids") if isinstance(opts.get("test_class_ids"), dict) else {}
+    max_not_open_probes = max(5, int(opts.get("max_not_open_probes", 120)))
+    max_not_open_sec = max(2.0, float(opts.get("max_not_open_sec", 30.0)))
 
     async def send_log(text: str):
         logger.info("[LIVE] %s", text)
@@ -481,17 +618,19 @@ async def run_live_snatch(
 
     async def try_hot_refresh() -> bool:
         await send_log("检测到 302/登录态失效，尝试从 CDP 自动热刷新 Token...")
-        st = await asyncio.to_thread(auth_mgr.refresh, "cdp", None, True)
+        async with auth_mgr.lock:
+            st = await asyncio.to_thread(auth_mgr.refresh, "cdp", None, True)
         if st["connected"] and auth_mgr.auth:
-            auth.cookie = auth_mgr.auth.cookie
-            auth.token = auth_mgr.auth.token
-            auth.referer = auth_mgr.auth.referer
             await send_log(f"Token 热刷新成功 ({st['token_preview']})")
             return True
         await send_log("自动热刷新失败，请检查调试浏览器登录态！")
         return False
 
+    def batch_code_of(cid: str) -> str:
+        return str((courses.get(cid) or {}).get("batch_code") or "")
+
     def build_form(cid: str) -> tuple[Dict[str, str], str]:
+        a = cur_auth()
         c = courses[cid]
         b_type = str(c.get("batch_type") or "02")
         tct = str(c.get("teaching_class_type") or ("XGXK" if b_type == "01" else "FANKC"))
@@ -499,31 +638,47 @@ async def run_live_snatch(
             tct = "QXKC"
         payload_data: Dict[str, Any] = {
             "operationType": "1",
-            "studentCode": auth.student_code,
+            "studentCode": a.student_code,
             "electiveBatchCode": str(c.get("batch_code") or ""),
             "teachingClassId": str(cid),
             "isMajor": "1",
-            "campus": str(c.get("campus") or auth.campus or "2"),
+            "campus": str(c.get("campus") or a.campus or "2"),
             "teachingClassType": tct,
         }
         if b_type == "01":
             payload_data["chooseVolunteer"] = str(wishes.get(cid) or "1")
+        test_cid = str(test_class_ids.get(cid) or c.get("test_class_id") or c.get("testTeachingClassID") or "").strip()
+        if test_cid:
+            payload_data["testTeachingClassID"] = test_cid
         return {"addParam": json.dumps({"data": payload_data}, separators=(",", ":"))}, b_type
 
     async def poll_status(session: aiohttp.ClientSession, batch_type: str) -> tuple[str, str]:
         deadline = time.monotonic() + 10.0
         await asyncio.sleep(0.05)
         while time.monotonic() < deadline:
+            a = cur_auth()
             try:
                 async with session.post(
                     STATUS_URL,
-                    data={"studentCode": auth.student_code},
-                    headers=auth.build_headers(batch_type),
+                    data={"studentCode": a.student_code},
+                    headers=a.build_headers(batch_type),
                     timeout=aiohttp.ClientTimeout(total=req_timeout),
+                    allow_redirects=False,
                 ) as resp:
                     txt = await resp.text()
-                    if "<html" in txt.lower():
-                        return "auth_fail", "studentstatus 返回 HTML"
+                    low = txt.lower()
+                    if resp.status in (301, 302, 401, 403):
+                        return "auth_fail", f"studentstatus HTTP {resp.status} 登录重定向"
+                    if "<html" in low or "<!doctype html" in low:
+                        if "统一身份认证" in txt or "cas" in low or "login" in low:
+                            return "auth_fail", f"studentstatus HTTP {resp.status} 返回登录页"
+                        logger.warning("studentstatus HTTP %s transient HTML, retrying...", resp.status)
+                        await asyncio.sleep(poll_interval)
+                        continue
+                    if resp.status >= 500:
+                        logger.warning("studentstatus HTTP %s, retrying...", resp.status)
+                        await asyncio.sleep(poll_interval)
+                        continue
                     j = json.loads(txt)
                     code = str(j.get("code", ""))
                     msg = str(j.get("msg") or "")
@@ -534,21 +689,47 @@ async def run_live_snatch(
             await asyncio.sleep(poll_interval)
         return "timeout", "队列确认超时"
 
-    async def keep_alive_once(session: aiohttp.ClientSession) -> bool:
-        url = f"{jnu_auth.BASE_URL}/student/{auth.student_code}.do?timestamp={int(time.time() * 1000)}"
+    async def keep_alive_once(
+        session: aiohttp.ClientSession,
+        timeout: float = 5.0,
+        allow_refresh: bool = True,
+    ) -> bool:
+        a = cur_auth()
+        url = f"{jnu_auth.BASE_URL}/student/{a.student_code}.do?timestamp={int(time.time() * 1000)}"
         try:
-            async with session.get(url, headers=auth.build_headers(), timeout=aiohttp.ClientTimeout(total=5)) as r:
+            async with session.get(
+                url,
+                headers=a.build_headers(),
+                timeout=aiohttp.ClientTimeout(total=timeout),
+                allow_redirects=False,
+            ) as r:
                 txt = await r.text()
-                if r.status == 200 and '"code":"1"' in txt:
+                low = txt.lower()
+                if r.status in (301, 302, 401, 403):
+                    return (await try_hot_refresh()) if allow_refresh else False
+                if r.status >= 500:
+                    return False
+                if "<html" in low or "<!doctype html" in low:
+                    if "统一身份认证" in txt or "cas" in low or "login" in low:
+                        return (await try_hot_refresh()) if allow_refresh else False
+                    return False
+                try:
+                    j = json.loads(txt)
+                except Exception:
+                    return False
+                code = str(j.get("code", ""))
+                if r.status == 200 and code == "1":
                     return True
-                return await try_hot_refresh()
+                if code in ("302", "401", "403"):
+                    return (await try_hot_refresh()) if allow_refresh else False
+                return False
         except Exception:
             return False
 
     started_all = time.monotonic()
     connector = aiohttp.TCPConnector(limit=16, keepalive_timeout=60, ssl=True)
     async with aiohttp.ClientSession(connector=connector) as session:
-        # 1. 实操倒计时待命阶段（精准对齐教务服务器时间 + 定时保活 + 提前5秒预热）
+        # 1. 实操倒计时待命阶段（精准对齐教务服务器时间 + 定时保活 + 提前5秒限超时预热）
         if mode == "live_arm" and target_begin:
             try:
                 target_ts = datetime.strptime(target_begin, "%Y-%m-%d %H:%M:%S").replace(tzinfo=jnu_auth.CN_TZ).timestamp()
@@ -557,9 +738,10 @@ async def run_live_snatch(
             fire_ts = target_ts - pre_fire_sec
             last_ka = time.monotonic()
             warmed = False
-            await send_log(f"已进入实操待命：目标 {target_begin}（服务器偏差 {auth_mgr.server_offset_sec:+.3f}s，提前 {pre_fire_sec}s 探路）")
+            sync_desc = f"服务器偏差 {auth_mgr.server_offset_sec:+.3f}s" if auth_mgr.clock_synced else "未对时(按本机时钟)"
+            await send_log(f"已进入实操待命：目标 {target_begin}（{sync_desc}，提前 {pre_fire_sec}s 探路）")
             while True:
-                rem = fire_ts - (time.time() + auth_mgr.server_offset_sec)
+                rem = fire_ts - (time.time() + (auth_mgr.server_offset_sec if auth_mgr.clock_synced else 0.0))
                 if rem <= 0:
                     await send_log("到点！发起实操突刺！")
                     break
@@ -569,22 +751,50 @@ async def run_live_snatch(
                     await send_log(f"保活心跳：{'会话正常 ✓' if ok else '保活异常！'}（距开抢 {int(rem)}s）")
                 if not warmed and rem <= 5.0:
                     warmed = True
-                    await send_log("倒计时 5 秒：预热 HTTPS 长连接...")
-                    await keep_alive_once(session)
+                    if rem > 1.2:
+                        warm_to = min(1.8, max(0.4, rem - 0.8))
+                        await send_log("倒计时 5 秒：预热 HTTPS 长连接...")
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(
+                                keep_alive_once(session, timeout=warm_to, allow_refresh=False),
+                                timeout=warm_to + 0.2,
+                            )
                 await asyncio.sleep(0.25 if rem > 5 else 0.02)
 
-        # 2. 按优先级串行队列执行（避免账号内撞锁）
+        # 2. 按优先级串行队列执行，并按 batch_code 独立维护开闸状态与未开放保护（避免多批次混合死循环）
         active_indices = [0] * len(groups)
         done_flags = [False] * len(groups)
         attempts_count = [0] * len(groups)
-        gate_opened = mode != "live_arm"
+        gate_opened_by_batch: Dict[str, bool] = {}
+        for g in groups:
+            for cid in g:
+                bc = batch_code_of(cid)
+                gate_opened_by_batch.setdefault(bc, mode != "live_arm")
+        not_open_counts: Dict[str, int] = {}
+        not_open_since: Dict[str, float] = {}
+        closed_batches: set[str] = set()
         auth_dead = False
-        max_rounds = 1 if mode == "live_single" else 60
+        max_rounds = 4 if mode == "live_single" else 60
+
+        async def defer_batch_groups(bc: str, detail: str, ms: int):
+            closed_batches.add(bc)
+            for idx_g, grp in enumerate(groups):
+                if done_flags[idx_g]:
+                    continue
+                cur_idx = active_indices[idx_g]
+                if cur_idx < len(grp) and batch_code_of(grp[cur_idx]) == bc:
+                    done_flags[idx_g] = True
+                    await ws.send_json({
+                        "type": "step", "group": grp[0], "cid": grp[cur_idx], "rank": cur_idx + 1,
+                        "phase": "批次未开放", "detail": detail,
+                        "attempts": attempts_count[idx_g], "ms": ms, "live": True,
+                    })
 
         async def submit_cid(g_idx: int, rank: int, cid: str) -> tuple[str, str, int]:
             t0 = time.monotonic()
             attempts_count[g_idx] += 1
             form_data, b_type = build_form(cid)
+            a = cur_auth()
             await ws.send_json({
                 "type": "step", "group": groups[g_idx][0], "cid": cid, "rank": rank,
                 "phase": "实操入队中", "attempts": attempts_count[g_idx], "live": True,
@@ -593,8 +803,9 @@ async def run_live_snatch(
                 async with session.post(
                     VOLUNTEER_URL,
                     data=form_data,
-                    headers=auth.build_headers(b_type),
+                    headers=a.build_headers(b_type),
                     timeout=aiohttp.ClientTimeout(total=req_timeout),
+                    allow_redirects=False,
                 ) as resp:
                     raw_text = await resp.text()
                     http_status = resp.status
@@ -603,8 +814,10 @@ async def run_live_snatch(
             except Exception as e:
                 return "retry", f"网络异常: {e}", round((time.monotonic() - t0) * 1000)
 
+            if http_status in (301, 302, 401, 403):
+                return "auth_fail", f"HTTP {http_status} 登录重定向", round((time.monotonic() - t0) * 1000)
             if "<html" in raw_text.lower() or "<!doctype html" in raw_text.lower():
-                if http_status in (301, 302, 401, 403) or "统一身份认证" in raw_text or "cas" in raw_text.lower():
+                if "统一身份认证" in raw_text or "cas" in raw_text.lower() or "login" in raw_text.lower():
                     return "auth_fail", f"HTTP {http_status} 登录重定向", round((time.monotonic() - t0) * 1000)
                 return "retry", f"HTTP {http_status} 服务端拥挤", round((time.monotonic() - t0) * 1000)
 
@@ -613,7 +826,7 @@ async def run_live_snatch(
                 code = str(rj.get("code", ""))
                 msg = str(rj.get("msg") or "")
             except Exception:
-                return "retry", f"非 JSON 响应", round((time.monotonic() - t0) * 1000)
+                return "retry", "非 JSON 响应", round((time.monotonic() - t0) * 1000)
 
             await send_log(f"[{courses[cid].get('course_name', cid)}] volunteer.do HTTP {http_status} code={code} {msg[:60]}")
 
@@ -633,8 +846,10 @@ async def run_live_snatch(
                     kind, reason = snatcher.classify_message(p_code, p_msg, snatch_strategy)
                     if kind == "already":
                         return "success", reason, ms
-                    if kind in ("full", "hard_fail"):
-                        return "fail", reason, ms
+                    if kind == "full":
+                        return "full", reason, ms
+                    if kind == "hard_fail":
+                        return "hard_fail", reason, ms
                     if kind == "auth_fail":
                         return "auth_fail", reason, ms
                     return "retry", reason, ms
@@ -651,9 +866,16 @@ async def run_live_snatch(
             if kind == "busy":
                 await poll_status(session, b_type)
                 return "retry", reason, ms
-            if kind in ("full", "hard_fail"):
-                return "fail", reason, ms
+            if kind == "full":
+                return "full", reason, ms
+            if kind == "hard_fail":
+                return "hard_fail", reason, ms
             return "retry", reason, ms
+
+        def fail_phase(outcome: str, has_next: bool) -> str:
+            if outcome == "full":
+                return "满员切备选" if has_next else "实操未中"
+            return "失败切备选" if has_next else "实操失败"
 
         round_num = 0
         while round_num < max_rounds and not auth_dead:
@@ -661,16 +883,27 @@ async def run_live_snatch(
             if not pending:
                 break
 
-            if not gate_opened:
-                gi = pending[0]
-                idx = active_indices[gi]
-                cid = groups[gi][idx]
-                outcome, detail, ms = await submit_cid(gi, idx + 1, cid)
+            # 开闸探路阶段：仅针对首个待处理组所属批次（若其尚未开闸）
+            first_gi = pending[0]
+            first_idx = active_indices[first_gi]
+            first_cid = groups[first_gi][first_idx]
+            first_bc = batch_code_of(first_cid)
+            if not gate_opened_by_batch.get(first_bc, False):
+                outcome, detail, ms = await submit_cid(first_gi, first_idx + 1, first_cid)
                 if outcome == "not_open":
+                    not_open_counts[first_bc] = not_open_counts.get(first_bc, 0) + 1
+                    not_open_since.setdefault(first_bc, time.monotonic())
                     await ws.send_json({
-                        "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                        "phase": "探路：尚未开闸", "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
+                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
+                        "phase": "探路：尚未开闸", "detail": detail, "attempts": attempts_count[first_gi], "ms": ms, "live": True,
                     })
+                    if (
+                        not_open_counts[first_bc] >= max_not_open_probes
+                        or (time.monotonic() - not_open_since[first_bc]) >= max_not_open_sec
+                    ):
+                        await send_log(f"批次 {first_bc[:8] or '默认'} 持续未开放（已探路 {not_open_counts[first_bc]} 次），已自动延后退出探路")
+                        await defer_batch_groups(first_bc, f"批次未开放(探路超限): {detail}", ms)
+                        continue
                     await asyncio.sleep(pre_probe_interval)
                     continue
                 if outcome == "auth_fail":
@@ -678,22 +911,32 @@ async def run_live_snatch(
                         auth_dead = True
                         break
                     continue
-                gate_opened = True
-                if outcome == "success":
-                    done_flags[gi] = True
+                if outcome == "retry":
+                    # 探路遇到超时/502 绝不提前破闸，保持探路并回传状态
                     await ws.send_json({
-                        "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                        "phase": "实操成功 ✓", "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
+                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
+                        "phase": f"探路重试 ({detail[:14]})", "detail": detail,
+                        "attempts": attempts_count[first_gi], "ms": ms, "live": True,
                     })
-                elif outcome == "fail":
-                    active_indices[gi] += 1
-                    has_next = active_indices[gi] < len(groups[gi])
-                    if not has_next:
-                        done_flags[gi] = True
+                    await asyncio.sleep(pre_probe_interval)
+                    continue
+                # 仅在明确收到业务结果（success / full / hard_fail）时标记该批次已开闸
+                gate_opened_by_batch[first_bc] = True
+                if outcome == "success":
+                    done_flags[first_gi] = True
                     await ws.send_json({
-                        "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                        "phase": "满员切备选" if has_next else "实操未中",
-                        "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
+                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
+                        "phase": "实操成功 ✓", "detail": detail, "attempts": attempts_count[first_gi], "ms": ms, "live": True,
+                    })
+                elif outcome in ("full", "hard_fail"):
+                    active_indices[first_gi] += 1
+                    has_next = active_indices[first_gi] < len(groups[first_gi])
+                    if not has_next:
+                        done_flags[first_gi] = True
+                    await ws.send_json({
+                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
+                        "phase": fail_phase(outcome, has_next),
+                        "detail": detail, "attempts": attempts_count[first_gi], "ms": ms, "live": True,
                     })
                 continue
 
@@ -706,8 +949,18 @@ async def run_live_snatch(
                         done_flags[gi] = True
                         break
                     cid = groups[gi][idx]
+                    bc = batch_code_of(cid)
+                    if bc in closed_batches:
+                        done_flags[gi] = True
+                        await ws.send_json({
+                            "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
+                            "phase": "批次未开放", "detail": "该批次未开放已延后",
+                            "attempts": attempts_count[gi], "ms": 0, "live": True,
+                        })
+                        break
                     outcome, detail, ms = await submit_cid(gi, idx + 1, cid)
                     if outcome == "success":
+                        gate_opened_by_batch[bc] = True
                         done_flags[gi] = True
                         any_progress = True
                         await ws.send_json({
@@ -715,7 +968,8 @@ async def run_live_snatch(
                             "phase": "实操成功 ✓", "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
                         })
                         break
-                    if outcome == "fail":
+                    if outcome in ("full", "hard_fail"):
+                        gate_opened_by_batch[bc] = True
                         active_indices[gi] += 1
                         any_progress = True
                         has_next = active_indices[gi] < len(groups[gi])
@@ -723,7 +977,7 @@ async def run_live_snatch(
                             done_flags[gi] = True
                         await ws.send_json({
                             "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                            "phase": "满员切备选" if has_next else "实操未中",
+                            "phase": fail_phase(outcome, has_next),
                             "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
                         })
                         continue
@@ -733,11 +987,18 @@ async def run_live_snatch(
                         auth_dead = True
                         break
                     if outcome == "not_open":
-                        gate_opened = False
+                        gate_opened_by_batch[bc] = False
+                        not_open_counts[bc] = not_open_counts.get(bc, 0) + 1
+                        not_open_since.setdefault(bc, time.monotonic())
                         await ws.send_json({
                             "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
                             "phase": "尚未开闸", "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
                         })
+                        other_open = any(v for k, v in gate_opened_by_batch.items() if k != bc)
+                        limit = min(6, max_not_open_probes) if other_open else max_not_open_probes
+                        if not_open_counts[bc] >= limit or (time.monotonic() - not_open_since[bc]) >= max_not_open_sec:
+                            await send_log(f"批次 {bc[:8] or '默认'} 尚未开放，已标记延后以避免阻塞其余批次")
+                            await defer_batch_groups(bc, f"批次未开放(已延后): {detail}", ms)
                         break
                     await ws.send_json({
                         "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
@@ -753,15 +1014,26 @@ async def run_live_snatch(
 
         # 3. 战后自动拉取官方最终已选课表核验
         verified_ids: List[str] = []
-        if not auth_dead and auth_mgr.student_data:
+        if not auth_dead and auth_mgr.student_data and auth_mgr.auth:
             batches = jnu_auth.get_selectable_batches(auth_mgr.student_data)
+            verify_ok = True
             for b in batches:
-                items = await asyncio.to_thread(jnu_auth.fetch_selected_courses, auth, b["code"], str(b.get("typeCode") or "02"))
-                for it in items:
-                    sid = str(it.get("teachingClassID") or it.get("teachingClassId") or "")
-                    if sid:
-                        verified_ids.append(sid)
-            await ws.send_json({"type": "verified", "class_ids": verified_ids})
+                try:
+                    items = await asyncio.to_thread(
+                        jnu_auth.fetch_selected_courses,
+                        auth_mgr.auth,
+                        b["code"],
+                        str(b.get("typeCode") or "02"),
+                    )
+                    for it in items:
+                        sid = str(it.get("teachingClassID") or it.get("teachingClassId") or "")
+                        if sid:
+                            verified_ids.append(sid)
+                except Exception as exc:
+                    verify_ok = False
+                    await send_log(f"官方课表核验失败({b.get('name', b['code'])}): {exc}")
+            if verify_ok or verified_ids:
+                await ws.send_json({"type": "verified", "class_ids": verified_ids})
 
     await ws.send_json({
         "type": "done",
@@ -775,6 +1047,12 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     auth_mgr = AuthManager(curl_path=curl_path)
     active_sockets: set[web.WebSocketResponse] = set()
     assist_task_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+    # 全局实操单实例互斥锁状态：防止多标签页同时发起实操抢课撞锁
+    live_snatch_holder: Dict[str, Any] = {"task": None, "ws": None}
+
+    def is_live_snatch_running() -> bool:
+        t = live_snatch_holder.get("task")
+        return bool(t and not t.done())
 
     async def broadcast(payload: Dict[str, Any]):
         for sock in list(active_sockets):
@@ -801,11 +1079,37 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                     on_event=on_evt,
                 )
                 if res.get("ok"):
-                    st = await asyncio.to_thread(auth_mgr.refresh, "cdp", port, False)
+                    # 首次进入选课页时 studentInfo 可能延迟写入，短间隔重试 3 次避免竞态失败
+                    st: Dict[str, Any] = {}
+                    for delay in (0.0, 0.45, 0.85):
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        async with auth_mgr.lock:
+                            st = await asyncio.to_thread(auth_mgr.refresh, "cdp", port, False)
+                        if st.get("connected"):
+                            break
+                    after_login = "minimize"  # minimize(推荐:保留CDP续签) | keep | close
+                    try:
+                        if state_path.exists():
+                            st_disk = json.loads(state_path.read_text("utf-8"))
+                            if st_disk.get("afterLoginBrowser") in ("minimize", "keep", "close"):
+                                after_login = st_disk["afterLoginBrowser"]
+                    except Exception:
+                        pass
+                    extra_tip = ""
+                    if st.get("connected"):
+                        if after_login == "minimize":
+                            if await asyncio.to_thread(jnu_auth.minimize_debug_browser, port):
+                                extra_tip = "，已自动最小化调试浏览器（保留后台 CDP 续签）"
+                        elif after_login == "close":
+                            if await asyncio.to_thread(jnu_auth.close_debug_browser, port):
+                                st = await asyncio.to_thread(auth_mgr.status_dict, True)
+                                extra_tip = "，已自动关闭调试浏览器"
+                    msg_ok = f"登录认证成功：{st['student_name']} ({st['student_code']}){extra_tip}"
                     await broadcast({
                         "type": "assist_done",
                         "ok": bool(st.get("connected")),
-                        "message": f"秒接力完成！已自动认证：{st['student_name']} ({st['student_code']})" if st.get("connected") else res.get("message", ""),
+                        "message": msg_ok if st.get("connected") else res.get("message", ""),
                         "auth": st,
                     })
                 else:
@@ -864,6 +1168,10 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
             "clock_synced": auth_mgr.clock_synced,
         })
 
+    async def time_sync(_):
+        res = await asyncio.to_thread(auth_mgr.sync_clock, 3)
+        return web.json_response(res)
+
     async def auth_status(_):
         st = await asyncio.to_thread(auth_mgr.status_dict, True)
         return web.json_response(st)
@@ -887,13 +1195,15 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         src = str(body.get("source") or "auto")
         port = int(body.get("cdp_port") or auth_mgr.cdp_port or 9222)
         reload_tab = bool(body.get("reload_tab", False))
-        st = await asyncio.to_thread(auth_mgr.refresh, src, port, reload_tab)
+        async with auth_mgr.lock:
+            st = await asyncio.to_thread(auth_mgr.refresh, src, port, reload_tab)
         return web.json_response(st)
 
     async def auth_import_curl(request: web.Request):
         body = await request.json()
         curl_text = str(body.get("curl_text") or "")
-        st = await asyncio.to_thread(auth_mgr.import_curl, curl_text)
+        async with auth_mgr.lock:
+            st = await asyncio.to_thread(auth_mgr.import_curl, curl_text)
         return web.json_response(st)
 
     async def auth_assist_login(request: web.Request):
@@ -907,16 +1217,31 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                 "message": f"未检测到调试浏览器 (:{port})，请先点「唤起调试浏览器」",
                 "auth": await asyncio.to_thread(auth_mgr.status_dict, True),
             })
+        await asyncio.to_thread(jnu_auth.bring_debug_browser_to_front, port)
         start_fast_assist_bg(port, preferred)
         return web.json_response({
             "ok": True,
             "stage": "watching",
-            "message": "已开启 60ms 极速接力监听：你划完滑块瞬间将自动点登录 → 选专业课轮次 → 点确认 → 进选课并抓 Token！",
+            "message": "已将调试浏览器置顶并开启极速接力监听：划完滑块瞬间将自动点登录 → 选专业课轮次 → 确认 → 抓 Token！",
             "auth": await asyncio.to_thread(auth_mgr.status_dict, True),
         })
 
+    async def auth_bring_front(request: web.Request):
+        body = await request.json() if request.can_read_body else {}
+        port = int(body.get("cdp_port") or auth_mgr.cdp_port or 9222)
+        ok = await asyncio.to_thread(jnu_auth.bring_debug_browser_to_front, port)
+        return web.json_response({"ok": ok})
+
+    async def auth_close_browser(request: web.Request):
+        body = await request.json() if request.can_read_body else {}
+        port = int(body.get("cdp_port") or auth_mgr.cdp_port or 9222)
+        ok = await asyncio.to_thread(jnu_auth.close_debug_browser, port)
+        st = await asyncio.to_thread(auth_mgr.status_dict, True)
+        return web.json_response({"ok": ok, "auth": st})
+
     async def diagnostics(_):
-        res = await asyncio.to_thread(auth_mgr.run_diagnostics, catalog_path)
+        async with auth_mgr.lock:
+            res = await asyncio.to_thread(auth_mgr.run_diagnostics, catalog_path)
         return web.json_response(res)
 
     async def cloud_scan(request: web.Request):
@@ -925,13 +1250,15 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         keyword = str(body.get("keyword") or "").strip()
         all_campus = bool(body.get("all_campus", False))
 
-        if not auth_mgr.auth:
-            st = await asyncio.to_thread(auth_mgr.refresh, "auto")
+        if not auth_mgr.auth or not auth_mgr.student_data:
+            async with auth_mgr.lock:
+                st = await asyncio.to_thread(auth_mgr.refresh, "auto")
             if not st["connected"]:
                 raise web.HTTPUnauthorized(text=f"云端抓课前请先完成认证：{st['error']}")
 
         src = auth_mgr.auth.source if auth_mgr.auth else "auto"
         try:
+            # 直接复用内存中已验证的 auth + student_data，并透传 catalog_path/state_path 原子写盘保护历史引用
             cat_dict, ordered = await asyncio.to_thread(
                 scanner.scan_all,
                 src,
@@ -939,6 +1266,10 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                 include_qxkc,
                 keyword,
                 all_campus,
+                auth_mgr.auth,
+                auth_mgr.student_data,
+                str(catalog_path),
+                str(state_path),
             )
             fresh = read_catalog(catalog_path)
             return web.json_response({
@@ -953,28 +1284,43 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
 
     async def cloud_selected(_):
         if not auth_mgr.auth or not auth_mgr.student_data:
-            st = await asyncio.to_thread(auth_mgr.refresh, "auto")
+            async with auth_mgr.lock:
+                st = await asyncio.to_thread(auth_mgr.refresh, "auto")
             if not st["connected"]:
                 raise web.HTTPUnauthorized(text=f"同步官方已选前请先认证：{st['error']}")
         assert auth_mgr.auth is not None and auth_mgr.student_data is not None
         batches = jnu_auth.get_selectable_batches(auth_mgr.student_data)
         items = []
         class_ids = []
-        for b in batches:
-            bt = str(b.get("typeCode") or "02")
-            res = await asyncio.to_thread(jnu_auth.fetch_selected_courses, auth_mgr.auth, b["code"], bt)
-            for it in res:
-                cid = str(it.get("teachingClassID") or it.get("teachingClassId") or "")
-                if cid and cid not in class_ids:
-                    class_ids.append(cid)
-                items.append({
-                    "class_id": cid,
-                    "course_name": it.get("courseName") or "",
-                    "teacher": it.get("teacherName") or "",
-                    "batch_code": b["code"],
-                    "batch_type": bt,
-                })
-        return web.json_response({"ok": True, "class_ids": class_ids, "items": items})
+        try:
+            for b in batches:
+                bt = str(b.get("typeCode") or "02")
+                res = await asyncio.to_thread(jnu_auth.fetch_selected_courses, auth_mgr.auth, b["code"], bt)
+                for it in res:
+                    cid = str(it.get("teachingClassID") or it.get("teachingClassId") or "")
+                    if cid and cid not in class_ids:
+                        class_ids.append(cid)
+                    items.append({
+                        "class_id": cid,
+                        "course_name": it.get("courseName") or "",
+                        "teacher": it.get("teacherName") or "",
+                        "batch_code": b["code"],
+                        "batch_type": bt,
+                    })
+        except Exception as exc:
+            msg = str(exc)
+            if "登录" in msg or "302" in msg or "401" in msg or "403" in msg:
+                raise web.HTTPUnauthorized(text=msg)
+            raise web.HTTPBadGateway(text=msg)
+
+        local_courses = load_merged_courses(catalog_path, state_path)
+        missing_items = [it for it in items if it["class_id"] and it["class_id"] not in local_courses]
+        return web.json_response({
+            "ok": True,
+            "class_ids": class_ids,
+            "items": items,
+            "missing_items": missing_items,
+        })
 
     async def cloud_capacities(request: web.Request):
         body = await request.json()
@@ -982,40 +1328,73 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         if not cids:
             return web.json_response({"ok": True, "live": False, "capacities": {}})
         if not auth_mgr.auth:
-            st = await asyncio.to_thread(auth_mgr.refresh, "auto")
+            async with auth_mgr.lock:
+                st = await asyncio.to_thread(auth_mgr.refresh, "auto")
             if not st["connected"]:
-                return web.json_response({"ok": False, "live": False, "error": st["error"], "capacities": {}})
+                return web.json_response({"ok": False, "live": False, "auth_expired": True, "error": st["error"], "capacities": {}})
         assert auth_mgr.auth is not None
 
         results: Dict[str, Dict[str, Any]] = {}
+        auth_expired = False
         headers = auth_mgr.auth.build_headers("02")
+        sem = asyncio.Semaphore(5)
+
         async with aiohttp.ClientSession() as sess:
             async def fetch_one(cid: str):
+                nonlocal auth_expired
                 params = {"teachingClassId": cid, "capacitySuffix": "", "timestamp": str(int(time.time() * 1000))}
-                try:
-                    async with sess.get(CAPACITY_URL, params=params, headers=headers, timeout=aiohttp.ClientTimeout(total=5)) as r:
-                        if r.status != 200:
-                            return
-                        txt = await r.text()
-                        if "<html" in txt.lower():
-                            return
-                        j = json.loads(txt)
-                        d = j.get("data") if isinstance(j.get("data"), dict) else j
-                        sel = d.get("numberOfSelected") or d.get("selected") or d.get("yxrs")
-                        cap = d.get("classCapacity") or d.get("capacity") or d.get("krl")
-                        if sel is not None and cap is not None:
-                            results[cid] = {
-                                "selected": int(sel),
-                                "capacity": int(cap),
-                                "is_full": int(sel) >= int(cap),
-                            }
-                except Exception:
-                    pass
+                async with sem:
+                    try:
+                        async with sess.get(
+                            CAPACITY_URL,
+                            params=params,
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=5),
+                            allow_redirects=False,
+                        ) as r:
+                            if r.status in (301, 302, 303, 307, 308, 401, 403):
+                                auth_expired = True
+                                return
+                            if r.status != 200:
+                                return
+                            txt = await r.text()
+                            low = txt.lower()
+                            if "<html" in low or "<!doctype html" in low:
+                                if "统一身份认证" in txt or "cas" in low or "login" in low:
+                                    auth_expired = True
+                                return
+                            j = json.loads(txt)
+                            if str(j.get("code", "")) in ("302", "401", "403"):
+                                auth_expired = True
+                                return
+                            d = j.get("data") if isinstance(j.get("data"), dict) else j
+                            sel = _first_not_none(d, "numberOfSelected", "selected", "yxrs")
+                            cap = _first_not_none(d, "classCapacity", "capacity", "krl")
+                            if sel is not None and cap is not None:
+                                sel_i = int(sel)
+                                cap_i = int(cap)
+                                results[cid] = {
+                                    "selected": sel_i,
+                                    "capacity": cap_i,
+                                    "is_full": sel_i >= cap_i,
+                                }
+                    except Exception:
+                        pass
 
             await asyncio.gather(*(fetch_one(cid) for cid in cids))
+
+        if auth_expired and not results:
+            return web.json_response({
+                "ok": False,
+                "live": False,
+                "auth_expired": True,
+                "error": "云端余量探测发现登录已失效，请重新抓取 Token 或导入 cURL",
+                "capacities": results,
+            })
         return web.json_response({
             "ok": True,
             "live": True,
+            "auth_expired": auth_expired,
             "checked_at": datetime.now().strftime("%H:%M:%S"),
             "capacities": results,
         })
@@ -1029,9 +1408,13 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         async def stop():
             nonlocal task
             if task:
+                is_global_live = live_snatch_holder.get("task") is task
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, ConnectionError):
                     await task
+                if is_global_live:
+                    live_snatch_holder["task"] = None
+                    live_snatch_holder["ws"] = None
                 task = None
 
         try:
@@ -1048,9 +1431,9 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                         await ws.send_json({"type": "stopped"})
                         continue
                     if task and not task.done():
-                        raise ValueError
+                        raise ValueError("当前连接已有任务运行中，请先停止")
 
-                    courses = read_catalog(catalog_path)["courses"]
+                    courses = load_merged_courses(catalog_path, state_path)
                     groups = payload.get("groups")
                     if not isinstance(groups, list) or not 1 <= len(groups) <= 100:
                         raise ValueError
@@ -1065,9 +1448,22 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                     elif mtype == "snatch":
                         if payload.get("confirm_live") is not True:
                             raise ValueError("缺少实操二次确认标志")
+                        if is_live_snatch_running():
+                            raise ValueError("已有实操抢课任务正在运行（全局单实例互斥保护），请先停止后再启动")
                         wishes = payload.get("wishes") if isinstance(payload.get("wishes"), dict) else {}
                         opts = payload.get("options") if isinstance(payload.get("options"), dict) else {}
-                        task = asyncio.create_task(run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts))
+
+                        async def _live_wrapper():
+                            try:
+                                await run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts)
+                            finally:
+                                if live_snatch_holder.get("ws") is ws:
+                                    live_snatch_holder["task"] = None
+                                    live_snatch_holder["ws"] = None
+
+                        task = asyncio.create_task(_live_wrapper())
+                        live_snatch_holder["task"] = task
+                        live_snatch_holder["ws"] = ws
                     else:
                         raise ValueError
                 except (ValueError, TypeError, KeyError, OSError) as exc:
@@ -1081,11 +1477,126 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     app.router.add_get("/api/state", state)
     app.router.add_put("/api/state", state)
     app.router.add_get("/api/clock", clock)
+    app.router.add_post("/api/time/sync", time_sync)
     app.router.add_get("/api/auth/status", auth_status)
     app.router.add_post("/api/auth/launch-browser", auth_launch)
     app.router.add_post("/api/auth/refresh", auth_refresh)
     app.router.add_post("/api/auth/import-curl", auth_import_curl)
     app.router.add_post("/api/auth/assist-login", auth_assist_login)
+    app.router.add_post("/api/auth/bring-front", auth_bring_front)
+    app.router.add_post("/api/auth/close-browser", auth_close_browser)
+
+    # 全程后台自动保活与掉线检测守护：区分明确认证失效与瞬时网络抖动，实操运行期间自动暂停干扰
+    guard_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+
+    async def session_guard_loop():
+        transient_fails = 0
+        while True:
+            try:
+                guard_on = True
+                interval = 40.0
+                after_login = "minimize"
+                try:
+                    if state_path.exists():
+                        st_disk = json.loads(state_path.read_text("utf-8"))
+                        guard_on = st_disk.get("sessionGuard", True) is not False
+                        interval = max(15.0, float(st_disk.get("keepAliveSec") or 40))
+                        if st_disk.get("afterLoginBrowser") in ("minimize", "keep", "close"):
+                            after_login = st_disk["afterLoginBrowser"]
+                        if st_disk.get("cdpPort"):
+                            auth_mgr.cdp_port = int(st_disk["cdpPort"])
+                except Exception:
+                    pass
+
+                await asyncio.sleep(interval)
+                if not guard_on or not auth_mgr.ever_connected:
+                    continue
+                # 实操抢课运行期间暂停后台保活守护，避免与实操并发争抢认证锁或弹窗干扰
+                if is_live_snatch_running():
+                    continue
+
+                async with auth_mgr.lock:
+                    if is_live_snatch_running():
+                        continue
+                    prev_source = auth_mgr.auth.source if auth_mgr.auth else "none"
+                    if auth_mgr.auth:
+                        v_status, v_reason = await asyncio.to_thread(auth_mgr.verify_alive_status)
+                        if v_status == "ok":
+                            transient_fails = 0
+                            continue
+                        if v_status == "transient":
+                            transient_fails += 1
+                            logger.warning("[GUARD] 保活遇到瞬时网络异常 (%d次): %s", transient_fails, v_reason)
+                            if transient_fails < 3:
+                                continue
+                            # 连续 3 次网络异常仍不清空内存登录态、不乱弹浏览器，仅继续观测
+                            continue
+                        # 明确认证失效 (302 / 401 / 403 / CAS HTML)
+                        transient_fails = 0
+
+                    logger.warning("[GUARD] 检测到明确认证失效，尝试自动续签...")
+                    cdp_open = await asyncio.to_thread(jnu_auth.is_cdp_available, auth_mgr.cdp_port)
+
+                    # 使用 cURL 或用户显式关闭了调试浏览器时：不乱弹调试浏览器，仅尝试刷新 cURL 并推送掉线提醒
+                    if prev_source == "curl" or (not cdp_open and after_login == "close"):
+                        st_curl = await asyncio.to_thread(auth_mgr.refresh, "curl", auth_mgr.cdp_port, False)
+                        if st_curl.get("connected"):
+                            await broadcast({"type": "auth_recovered", "message": f"后台保活：已从 curl_input.txt 恢复认证 ({st_curl['token_preview']})", "auth": st_curl})
+                            continue
+                        if not auth_mgr.drop_notified:
+                            auth_mgr.drop_notified = True
+                            st_now = await asyncio.to_thread(auth_mgr.status_dict, True)
+                            await broadcast({
+                                "type": "auth_dropped",
+                                "message": "⚠ 检测到教务登录态已失效！请重新粘贴最新 cURL 或手动唤起调试浏览器重新登录",
+                                "auth": st_now,
+                            })
+                        continue
+
+                    # CDP 模式下尝试 2 级静默自救（1. 直接重抓 CDP  2. Page.reload 无感 CAS 续签）
+                    if cdp_open:
+                        st1 = await asyncio.to_thread(auth_mgr.refresh, "cdp", auth_mgr.cdp_port, False)
+                        if st1.get("connected"):
+                            await broadcast({"type": "auth_recovered", "message": f"后台保活：已自动从浏览器续签 Token ({st1['token_preview']})", "auth": st1})
+                            continue
+
+                        st2 = await asyncio.to_thread(auth_mgr.refresh, "cdp", auth_mgr.cdp_port, True)
+                        if st2.get("connected"):
+                            await broadcast({"type": "auth_recovered", "message": f"后台保活：已无感刷新续签成功 ({st2['token_preview']})", "auth": st2})
+                            continue
+
+                    # 无法静默恢复（需要人工划滑块/扫码）：仅在 CDP 模式下置顶/唤起调试浏览器 + 开启接力 + 强提醒
+                    if not auth_mgr.drop_notified:
+                        auth_mgr.drop_notified = True
+                        logger.warning("[GUARD] 无法静默恢复，自动弹出置顶调试浏览器等待人工过滑块")
+                        await asyncio.to_thread(jnu_auth.launch_debug_browser, auth_mgr.cdp_port)
+                        await asyncio.to_thread(jnu_auth.bring_debug_browser_to_front, auth_mgr.cdp_port)
+                        start_fast_assist_bg(auth_mgr.cdp_port, "专业课选课轮次")
+                        st_now = await asyncio.to_thread(auth_mgr.status_dict, True)
+                        await broadcast({
+                            "type": "auth_dropped",
+                            "message": "⚠ 检测到教务登录已掉线且无法无感续签！已自动将调试浏览器弹到最前面，请划一下滑块（划完将自动恢复）",
+                            "auth": st_now,
+                        })
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("[GUARD] loop error: %s", exc)
+                await asyncio.sleep(5)
+
+    async def start_guard(_app):
+        guard_holder["task"] = asyncio.create_task(session_guard_loop())
+
+    async def stop_guard(_app):
+        for holder in (guard_holder, assist_task_holder, live_snatch_holder):
+            t = holder.get("task")
+            if t and not t.done():
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
+
+    app.on_startup.append(start_guard)
+    app.on_cleanup.append(stop_guard)
     app.router.add_post("/api/diagnostics", diagnostics)
     app.router.add_post("/api/cloud/scan", cloud_scan)
     app.router.add_post("/api/cloud/selected", cloud_selected)

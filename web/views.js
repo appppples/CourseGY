@@ -25,12 +25,16 @@ export function shell({s,data,page,list,online,auth}) {
     authCls='tone1'
     dotCls='warn'
   }
+  const batches=data.batches||[]
+  const batchOpts=batches.length
+    ? batches.map(b=>[b.code,b.name||`${(data.campus||'').replace('校区','')} · ${b.type_code==='01'?'通选课预选':'专业课正选'}`])
+    : [['','暂无可选批次']]
   document.querySelector('header').innerHTML=`<h1>${icon('graduation-cap')}暨大选课工作台</h1>
-    ${select('batch',data.batches.map(b=>[b.code,`${data.campus.replace('校区','')} · ${b.type_code==='01'?'通选课预选':'专业课正选'}`]),s.batch)}
+    ${select('batch',batchOpts,s.batch)}
     <div class="grow"></div>
     ${btn('connection',`<i class="status ${dotCls}"></i>${e(authLabel)} ${icon('chevron-down')}`,'',authCls,'点击管理 CDP 自动抓 Token / cURL / 网络自检')}
     ${chip(`学分 ${total}/22`,total>22?4:1)}
-    <span class="chip tone3" title="教务服务器校准时间（点开连接菜单或自检可重新对时）" id="clock"></span>`
+    <button class="chip tone3" data-act="syncTime" id="clock" title="点击立即校准教务服务器时间"></button>`
   document.querySelector('nav').innerHTML=modes.map((m,i)=>btn('nav',icon(symbols[i])+m,i,i===page?'active':'')).join('')
 }
 
@@ -172,9 +176,12 @@ export function library({s,all,ui,list,plan}) {
 
 export function queue({plan,by,s,ui,list}) {
   return plan.groups.map((g,i)=>{
-    const c=by[g[0]],open=ui.expanded.has(c.key)
-    const ranks=g.map((id,j)=>{
-      const item=by[id], warning=list.some(x=>x.key!==item.key&&conflict(x,item))
+    const validIds=g.filter(id=>by[id])
+    if(!validIds.length)return ''
+    const c=by[validIds[0]],open=ui.expanded.has(c.key)
+    const isAlreadyFixed=s.fixed.some(fid=>by[fid]?.key===c.key)
+    const ranks=validIds.map((id,j)=>{
+      const item=by[id], warning=!isAlreadyFixed&&list.some(x=>x.key!==item.key&&conflict(x,item))
       return `<div class="row rank" draggable="true" data-rank="${j}" data-hover="${id}">
         ${btn('preview',`P${j+1} · ${e(item.teacher)} ${warning?'冲突':''}`,id,warning?'bad':'',item.time_place)}
         ${item.batch_type==='01'?select('wish:'+id,[1,2,3].map(n=>[n,n+'志愿']),s.wishes[id]||1):''}
@@ -182,14 +189,14 @@ export function queue({plan,by,s,ui,list}) {
     }).join('')
     return `<section class="group tone${c.tone} ${open?'open':''}" draggable="true" data-group="${i}" data-key="${e(c.key)}">
       ${btn('expand',`${icon('grip-vertical')}<b class="number">${String(i+1).padStart(2,'0')}</b>
-        <div class="grow"><strong>${e(c.name)}</strong><small>${g.map((id,j)=>`P${j+1} ${e(by[id].teacher)}`).join(' / ')}</small></div><span class="chev">${icon('chevron-down')}</span>`,c.key,'groupName')}
+        <div class="grow"><strong>${e(c.name)} ${isAlreadyFixed?'<span class="chip tone0">已选跳过</span>':''}</strong><small>${validIds.map((id,j)=>`P${j+1} ${e(by[id].teacher)}`).join(' / ')}</small></div><span class="chev">${icon('chevron-down')}</span>`,c.key,'groupName')}
       <div class="rankWrap"><div class="rankInner">${ranks}</div></div></section>`
   }).join('')||'<p class="empty">暂无首选课程</p>'
 }
 
 export function planner(ctx) {
   const {s,plan,ui,list,by}=ctx, summary=stats(list),problems=issues(list)
-  const backups=plan.groups.flatMap(g=>g.slice(1)).map(id=>by[id])
+  const backups=plan.groups.flatMap(g=>g.slice(1)).map(id=>by[id]).filter(Boolean)
   const bad=backups.filter(c=>issues([...list.filter(x=>x.key!==c.key),c]).length)
   const lib=library(ctx)
   return `<div class="planner pageEnter">
@@ -225,7 +232,7 @@ export function planner(ctx) {
 }
 
 export function smart({s,all,by},o) {
-  const available=[...new Map(all.map(c=>[c.key,c.name]))].filter(([k])=>!o.required.includes(k)&&!s.fixed.some(id=>by[id].key===k))
+  const available=[...new Map(all.map(c=>[c.key,c.name]))].filter(([k])=>!o.required.includes(k)&&!s.fixed.some(id=>by[id]?.key===k))
   return `<div class="smart"><section class="stack scroll">
     <h3>${icon('graduation-cap')}必选课与避雷</h3>
     <div class="flow choices">${o.required.map(k=>{
@@ -268,17 +275,20 @@ export function diagList(diag) {
   }).join('')}</div>`
 }
 
-export function command({s,by,plan,list,run,online,offset,batch,auth,diag}) {
+export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth,diag}) {
   const rows=run.groups??plan.groups, problems=issues(list), a=auth||{}
+  const effBatch=targetBatch||batch||{}
+  const beginStr=effBatch.begin_time||''
   const clockLabel=a.clock_synced
     ? `服务器偏差 ${(a.server_offset_ms/1000).toFixed(3)}s · RTT ${a.rtt_ms??'-'}ms`
-    : `本地偏差 ${offset} ms（建议点自检同步教务时钟）`
+    : `未对时 · 本地偏差 ${offset} ms（建议点校准时间）`
   const modeTag=run.active?(run.live?chip('实操运行中 · LIVE',4):chip('Dry-Run 彩排中',1)):chip('实操 & 彩排双模就绪',0)
   return `<div class="page stack pageEnter"><section class="panel stack countdown">
     <div class="row">
-      <h3>距 ${e(batch.begin_time)} 开抢 · ${a.clock_synced?'已对齐教务服务器时间':'本机时间'}</h3>
+      <h3>${beginStr?`距 ${e(beginStr)} 开抢`:'暂无预设开抢时间'} · ${a.clock_synced?'已对齐教务服务器时间':'本机时间（未对时）'}</h3>
       ${modeTag}
       <div class="grow"></div>
+      ${btn('syncTime',icon('clock')+'校准时间','','tone3','校准教务服务器时钟偏差')}
       ${btn('runDiag',icon('activity')+'网络全面自检','','tone2')}
       ${btn('refreshCdp',icon('key-round')+'自动抓 Token','','tone0')}
     </div>
@@ -307,9 +317,12 @@ export function command({s,by,plan,list,run,online,offset,batch,auth,diag}) {
     <table><thead><tr><th>#</th><th>课程 / 老师</th><th>教学班</th><th>类型</th><th>两阶段状态</th><th>尝试</th><th>耗时</th></tr></thead>
     <tbody>${rows.map((g,i)=>{
       const step=run.steps[g[0]],c=by[step?.cid||g[0]]
-      const stTone=!step?2:(step.phase?.includes('成功')||step.phase==='模拟确认')?0:(step.phase?.includes('未中')||step.phase?.includes('满员'))?4:1
+      if(!c)return ''
+      const isSkipped=!step && s.fixed.some(fid=>by[fid]?.key===c.key)
+      const stText=step?`P${step.rank} ${step.phase}`:(isSkipped?'已选跳过':'排队待命')
+      const stTone=!step?(isSkipped?0:2):(step.phase?.includes('成功')||step.phase==='模拟确认')?0:(step.phase?.includes('未中')||step.phase?.includes('满员')||step.phase?.includes('失败')||step.phase?.includes('未开放'))?4:1
       return `<tr><td>${i+1}</td><td>${e(c.name)}<small>${e(c.teacher)}${c.batch_type==='01'?` · 志愿 ${s.wishes[c.id]||1}`:''}</small></td>
-      <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(step?`P${step.rank} ${step.phase}`:'排队待命',stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
+      <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(stText,stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
     }).join('')}</tbody></table></section>
     <div class="stack"><section class="panel stack grow"><h2>实时通信日志</h2><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」体检，或选择「Dry-Run 彩排」/「实操倒计时待命」'}</div></section>
     <section class="panel stack verify"><h2>官方课表终验 (courseResult.do)</h2><h3>已核验落袋 ${s.fixed.length} 门</h3>
@@ -331,8 +344,8 @@ export function radar({s,by,watch,auth}) {
     ${btn('addWatch',icon('plus')+'添加蹲守课','','tone5')}</section>
     <div class="cols grow"><section class="panel stack"><h2>蹲守目标列表 (${s.radar.length} 门)</h2>
     <small>最近探测 ${e(watch.updated)} · ${a.connected?'直连教务 capacity.do，不占用提交锁':'当前未认证，仅对比本地快照'}</small>
-    <div class="scroll grow">${s.radar.map(id=>{
-      const c=by[id],left=Math.max(0,c.capacity-c.selected)
+    <div class="scroll grow">${s.radar.filter(id=>by[id]).map(id=>{
+      const c=by[id],left=Math.max(0,(+c.capacity||0)-(+c.selected||0))
       const other=s.fixed.find(x=>by[x]?.key===c.key)
       return `<div class="target row">${btn('detail',icon(c.type==='体育'?'medal':'book-open'),id,'stamp tone'+c.tone,'课程详情')}
       <div class="grow"><strong>${e(c.name)} · ${e(c.teacher)}</strong><small>${e(c.short)} · cid=${c.id}</small></div>
@@ -371,7 +384,7 @@ export function settings({s,data,offset,all,auth}) {
       </div>
     </section>
     <section class="panel stack">${head(1)}
-      <label>教务服务器偏差 ${chip(a.clock_synced?`${(a.server_offset_ms/1000).toFixed(3)}s (RTT ${a.rtt_ms??'-'}ms)`:`未对时 (${offset}ms)`,a.clock_synced?0:2)}${btn('runDiag','网络全面自检','','tone0')}</label>
+      <label>教务服务器偏差 ${chip(a.clock_synced?`${(a.server_offset_ms/1000).toFixed(3)}s (RTT ${a.rtt_ms??'-'}ms)`:`未对时 (${offset}ms)`,a.clock_synced?0:2)}${btn('syncTime','校准时间','','tone3')}${btn('runDiag','网络全面自检','','tone0')}</label>
       <div class="timingGrid">
         <label>提前探路(s)<input type="number" step="0.05" min="0" max="3" data-bind="preFireSec" value="${+(s.preFireSec??0.4)}"></label>
         <label>未开闸间隔(ms)<input type="number" min="50" max="1000" data-bind="preProbeMs" value="${+(s.preProbeMs??120)}"></label>
@@ -385,6 +398,8 @@ export function settings({s,data,offset,all,auth}) {
     </section>
     <section class="panel stack">${head(2)}
       ${check('protect','严禁脚本自动退课（强制保护，绝不调用退课接口）',true,true)}
+      ${check('sessionGuard','全程自动保活 & 掉线无法恢复时自动置顶弹出浏览器',s.sessionGuard!==false)}
+      <label>登录成功后调试浏览器 ${select('afterLoginBrowser',[['minimize','自动最小化到任务栏（推荐，保留CDP续签）'],['keep','保持打开不隐藏'],['close','自动关闭（仅靠HTTP保活）']],s.afterLoginBrowser||'minimize')}</label>
       ${check('defer','通选预选延迟至专业课正选完成后提交',s.defer)}
       ${check('autoSnatch','捡漏雷达发现余量时自动实操秒抢',Boolean(s.autoSnatch))}
       <h3>已屏蔽教师</h3><div class="flow">${s.banned.map(t=>btn('unban',e(t)+' ×',t,'tone4')).join('')||'暂无'}</div>
