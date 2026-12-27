@@ -740,6 +740,56 @@ class WorkbenchTests(AioHTTPTestCase):
                         break
         self.assertEqual(tracker["peak"], 2)
 
+    async def test_hot_refresh_failure_emits_error_and_null_options_safe(self):
+        """回归测试：并发 302 热刷新失败绝不误返 True 且必须发 error 终止；null 选项值不会炸死任务。"""
+        fake_auth = wb.jnu_auth.AuthContext(cookie="c=1", token="t1", student_code="2025000000", source="cdp")
+        fake_stu = {"code": "2025000000", "electiveBatchList": []}
+        refresh_calls = {"n": 0}
+
+        def fake_refresh(mgr, source="auto", cdp_port=None, reload_tab=False):
+            refresh_calls["n"] += 1
+            if refresh_calls["n"] == 1:
+                # 首次启动时假装已认证
+                mgr.auth = fake_auth
+                mgr.student_data = fake_stu
+                return {"connected": True, "source": "cdp", "error": "", "token_preview": "t1"}
+            # 热刷新失败但旧 auth 仍留在内存中 -> 绝不能被后续并发 worker 误判为恢复成功
+            return {"connected": False, "source": "cdp", "error": "CDP 已过期"}
+
+        class Fake302Session:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+            def post(self, url, data=None, **kw):
+                return _FakeAioResp(302, text_body="<html>cas login</html>")
+
+        with patch.object(wb.AuthManager, "refresh", fake_refresh), \
+             patch.object(wb.aiohttp, "ClientSession", Fake302Session):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({
+                    "type": "snatch",
+                    "confirm_live": True,
+                    "groups": [["1"], ["2"]],
+                    "options": {
+                        "mode": "live_now",
+                        "window_size": None,
+                        "timeout_sec": "",
+                        "stagger_ms": 0,
+                    },
+                })
+                events = []
+                while True:
+                    m = await ws.receive_json(timeout=5)
+                    events.append(m)
+                    if m.get("type") in ("done", "error"):
+                        break
+
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("失效", events[-1]["message"])
+        # 首次启动认证 1 次 + 并发 302 仅触发 1 次热刷新（冷却期内直接复用失败结果）
+        self.assertEqual(refresh_calls["n"], 2)
+
     async def test_launch(self):
         with wb.bind(0) as first:
             first.listen()

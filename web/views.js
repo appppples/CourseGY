@@ -12,7 +12,7 @@ export const split=(act,label,items)=>`<div class="split">${btn(act,label,'','pr
 const modes=['排课','指挥室','捡漏','设置']
 const symbols=['calendar-check','radio','radar','settings']
 
-export function shell({s,data,page,list,online,auth}) {
+export function shell({s,data,batches:liveBatches,page,list,online,auth}) {
   const total=sum(list)
   const a=auth||{}
   let authLabel='未认证 · 点击登录', authCls='bad', dotCls=''
@@ -25,7 +25,7 @@ export function shell({s,data,page,list,online,auth}) {
     authCls='tone1'
     dotCls='warn'
   }
-  const batches=data.batches||[]
+  const batches=liveBatches||data.batches||[]
   const batchOpts=batches.length
     ? batches.map(b=>[b.code,b.name||`${(data.campus||'').replace('校区','')} · ${b.type_code==='01'?'通选课预选':'专业课正选'}`])
     : [['','暂无可选批次']]

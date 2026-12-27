@@ -601,28 +601,46 @@ async def run_live_snatch(
         assert a is not None
         return a
 
+    def _opt_int(key: str, default: int, lo: int, hi: int) -> int:
+        raw = opts.get(key, default)
+        try:
+            v = int(default if raw in (None, "") else raw)
+        except (TypeError, ValueError):
+            v = default
+        return max(lo, min(hi, v))
+
+    def _opt_float(key: str, default: float, lo: float, hi: float) -> float:
+        raw = opts.get(key, default)
+        try:
+            v = float(default if raw in (None, "") else raw)
+            if v != v or v in (float("inf"), float("-inf")):
+                v = default
+        except (TypeError, ValueError):
+            v = default
+        return max(lo, min(hi, v))
+
     mode = str(opts.get("mode") or "live_now")  # live_arm | live_now | live_general | live_single
     snatch_strategy = "leak" if opts.get("leak_mode") else "sprint"
-    pre_fire_sec = float(opts.get("pre_fire_sec", 0.40))
-    pre_probe_interval = max(0.05, float(opts.get("pre_probe_ms", 120)) / 1000.0)
-    poll_interval = max(0.03, float(opts.get("poll_ms", 60)) / 1000.0)
-    poll_timeout_sec = max(1.0, min(30.0, float(opts.get("poll_timeout_sec", 8.0))))
-    req_timeout = max(0.5, min(15.0, float(opts.get("timeout_sec", 2.5))))
-    retry_base_sec = max(0.02, min(2.0, float(opts.get("retry_ms", 150)) / 1000.0))
-    keep_alive_sec = max(15.0, min(180.0, float(opts.get("keep_alive_sec", 45.0))))
-    window_size = max(0, min(100, int(opts.get("window_size", 3))))
-    hedge_count = max(1, min(4, int(opts.get("hedge_count", 1))))
-    max_inflight = max(1, min(32, int(opts.get("max_inflight", 8))))
-    stagger_sec = max(0.0, min(0.5, float(opts.get("stagger_ms", 50)) / 1000.0))
+    pre_fire_sec = _opt_float("pre_fire_sec", 0.40, 0.0, 5.0)
+    pre_probe_interval = _opt_float("pre_probe_ms", 120.0, 50.0, 5000.0) / 1000.0
+    poll_interval = _opt_float("poll_ms", 60.0, 30.0, 2000.0) / 1000.0
+    poll_timeout_sec = _opt_float("poll_timeout_sec", 8.0, 1.0, 30.0)
+    req_timeout = _opt_float("timeout_sec", 2.5, 0.5, 15.0)
+    retry_base_sec = _opt_float("retry_ms", 150.0, 20.0, 2000.0) / 1000.0
+    keep_alive_sec = _opt_float("keep_alive_sec", 45.0, 15.0, 180.0)
+    window_size = _opt_int("window_size", 3, 0, 100)
+    hedge_count = _opt_int("hedge_count", 1, 1, 4)
+    max_inflight = _opt_int("max_inflight", 8, 1, 32)
+    stagger_sec = _opt_float("stagger_ms", 50.0, 0.0, 500.0) / 1000.0
     strict_verify = bool(opts.get("strict_verify", False))
     default_max_rounds = 4 if mode == "live_single" else 60
-    max_rounds = max(0, int(opts.get("max_rounds", default_max_rounds)))  # 0 = 不限有效轮数
-    reconcile_wait_sec = max(0.0, float(opts.get("reconcile_wait_ms", 600)) / 1000.0)
-    reconcile_recheck_sec = max(0.0, float(opts.get("reconcile_recheck_ms", 800)) / 1000.0)
+    max_rounds = _opt_int("max_rounds", default_max_rounds, 0, 999999)  # 0 = 不限有效轮数
+    reconcile_wait_sec = _opt_float("reconcile_wait_ms", 600.0, 0.0, 10000.0) / 1000.0
+    reconcile_recheck_sec = _opt_float("reconcile_recheck_ms", 800.0, 0.0, 10000.0) / 1000.0
     target_begin = str(opts.get("begin_time") or "")
     test_class_ids = opts.get("test_class_ids") if isinstance(opts.get("test_class_ids"), dict) else {}
-    max_not_open_probes = max(5, int(opts.get("max_not_open_probes", 120)))
-    max_not_open_sec = max(2.0, float(opts.get("max_not_open_sec", 30.0)))
+    max_not_open_probes = _opt_int("max_not_open_probes", 120, 5, 10000)
+    max_not_open_sec = _opt_float("max_not_open_sec", 30.0, 2.0, 600.0)
 
     async def send_log(text: str):
         logger.info("[LIVE] %s", text)
@@ -631,20 +649,23 @@ async def run_live_snatch(
 
     hot_refresh_lock = asyncio.Lock()
     last_hot_refresh_ts = 0.0
+    last_hot_refresh_ok = False
 
     async def try_hot_refresh() -> bool:
-        nonlocal last_hot_refresh_ts
+        nonlocal last_hot_refresh_ts, last_hot_refresh_ok
         async with hot_refresh_lock:
             now_m = time.monotonic()
-            if now_m - last_hot_refresh_ts < 2.0 and auth_mgr.auth is not None:
-                return True
+            if last_hot_refresh_ts > 0.0 and (now_m - last_hot_refresh_ts) < 2.0:
+                return last_hot_refresh_ok
             last_hot_refresh_ts = now_m
             await send_log("检测到 302/登录态失效，尝试从 CDP 自动热刷新 Token...")
             async with auth_mgr.lock:
                 st = await asyncio.to_thread(auth_mgr.refresh, "cdp", None, True)
             if st.get("connected") and auth_mgr.auth:
+                last_hot_refresh_ok = True
                 await send_log(f"Token 热刷新成功 ({st.get('token_preview', '')})")
                 return True
+            last_hot_refresh_ok = False
             await send_log("自动热刷新失败，请检查调试浏览器登录态！")
             return False
 
@@ -1297,13 +1318,20 @@ async def run_live_snatch(
                     await ws.send_json({"type": "verified", "class_ids": sorted(ver_set)})
 
     with contextlib.suppress(ConnectionError):
-        await ws.send_json({
-            "type": "done",
-            "live": True,
-            "overload_count": overload_count,
-            "rate_limit_count": rate_limit_count,
-            "ms": round((time.monotonic() - started_all) * 1000),
-        })
+        if auth_dead:
+            await ws.send_json({
+                "type": "error",
+                "live": True,
+                "message": "登录态已失效且 CDP 自动热刷新失败，实操抢课已终止，请重新登录后再试",
+            })
+        else:
+            await ws.send_json({
+                "type": "done",
+                "live": True,
+                "overload_count": overload_count,
+                "rate_limit_count": rate_limit_count,
+                "ms": round((time.monotonic() - started_all) * 1000),
+            })
 
 
 def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path: Path = CURL_FILE) -> web.Application:
@@ -1720,6 +1748,12 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                         async def _live_wrapper():
                             try:
                                 await run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                logger.exception("[LIVE] unhandled exception in run_live_snatch")
+                                with contextlib.suppress(ConnectionError, RuntimeError):
+                                    await ws.send_json({"type": "error", "live": True, "message": f"实操引擎异常终止: {exc}"})
                             finally:
                                 if live_snatch_holder.get("ws") is ws:
                                     live_snatch_holder["task"] = None

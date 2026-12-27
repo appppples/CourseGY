@@ -54,7 +54,7 @@ const activeQueueGroups=()=>{
 }
 const online=()=>ws?.readyState===1
 const context=()=>({s,data,all,by,page,ui,list:list(),plan:plan(),run,online:online(),offset,batch:batch(),
-  targetBatch:targetBatchFor(run.groups||activeQueueGroups()),watch,auth,diag})
+  batches:mergedBatches(),targetBatch:targetBatchFor(run.groups||activeQueueGroups()),watch,auth,diag})
 const toggle=(a,k)=>a.includes(k)?a.filter(x=>x!==k):[...a,k]
 const icons=()=>window.lucide?.createIcons()
 const effectiveOffsetMs=()=>auth?.clock_synced?(offset+(auth.server_offset_ms||0)):offset
