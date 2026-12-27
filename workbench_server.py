@@ -8,7 +8,9 @@ import contextlib
 import json
 import logging
 import os
+import random
 import socket
+from collections import deque
 import subprocess
 import time
 import urllib.request
@@ -604,8 +606,19 @@ async def run_live_snatch(
     pre_fire_sec = float(opts.get("pre_fire_sec", 0.40))
     pre_probe_interval = max(0.05, float(opts.get("pre_probe_ms", 120)) / 1000.0)
     poll_interval = max(0.03, float(opts.get("poll_ms", 60)) / 1000.0)
-    req_timeout = max(2.0, float(opts.get("timeout_sec", 6.0)))
-    keep_alive_sec = max(15.0, float(opts.get("keep_alive_sec", 45.0)))
+    poll_timeout_sec = max(1.0, min(30.0, float(opts.get("poll_timeout_sec", 8.0))))
+    req_timeout = max(0.5, min(15.0, float(opts.get("timeout_sec", 2.5))))
+    retry_base_sec = max(0.02, min(2.0, float(opts.get("retry_ms", 150)) / 1000.0))
+    keep_alive_sec = max(15.0, min(180.0, float(opts.get("keep_alive_sec", 45.0))))
+    window_size = max(0, min(100, int(opts.get("window_size", 3))))
+    hedge_count = max(1, min(4, int(opts.get("hedge_count", 1))))
+    max_inflight = max(1, min(32, int(opts.get("max_inflight", 8))))
+    stagger_sec = max(0.0, min(0.5, float(opts.get("stagger_ms", 50)) / 1000.0))
+    strict_verify = bool(opts.get("strict_verify", False))
+    default_max_rounds = 4 if mode == "live_single" else 60
+    max_rounds = max(0, int(opts.get("max_rounds", default_max_rounds)))  # 0 = 不限有效轮数
+    reconcile_wait_sec = max(0.0, float(opts.get("reconcile_wait_ms", 600)) / 1000.0)
+    reconcile_recheck_sec = max(0.0, float(opts.get("reconcile_recheck_ms", 800)) / 1000.0)
     target_begin = str(opts.get("begin_time") or "")
     test_class_ids = opts.get("test_class_ids") if isinstance(opts.get("test_class_ids"), dict) else {}
     max_not_open_probes = max(5, int(opts.get("max_not_open_probes", 120)))
@@ -616,18 +629,30 @@ async def run_live_snatch(
         with contextlib.suppress(ConnectionError):
             await ws.send_json({"type": "log", "text": text})
 
+    hot_refresh_lock = asyncio.Lock()
+    last_hot_refresh_ts = 0.0
+
     async def try_hot_refresh() -> bool:
-        await send_log("检测到 302/登录态失效，尝试从 CDP 自动热刷新 Token...")
-        async with auth_mgr.lock:
-            st = await asyncio.to_thread(auth_mgr.refresh, "cdp", None, True)
-        if st["connected"] and auth_mgr.auth:
-            await send_log(f"Token 热刷新成功 ({st['token_preview']})")
-            return True
-        await send_log("自动热刷新失败，请检查调试浏览器登录态！")
-        return False
+        nonlocal last_hot_refresh_ts
+        async with hot_refresh_lock:
+            now_m = time.monotonic()
+            if now_m - last_hot_refresh_ts < 2.0 and auth_mgr.auth is not None:
+                return True
+            last_hot_refresh_ts = now_m
+            await send_log("检测到 302/登录态失效，尝试从 CDP 自动热刷新 Token...")
+            async with auth_mgr.lock:
+                st = await asyncio.to_thread(auth_mgr.refresh, "cdp", None, True)
+            if st.get("connected") and auth_mgr.auth:
+                await send_log(f"Token 热刷新成功 ({st.get('token_preview', '')})")
+                return True
+            await send_log("自动热刷新失败，请检查调试浏览器登录态！")
+            return False
 
     def batch_code_of(cid: str) -> str:
         return str((courses.get(cid) or {}).get("batch_code") or "")
+
+    def batch_type_of(cid: str) -> str:
+        return str((courses.get(cid) or {}).get("batch_type") or "02")
 
     def build_form(cid: str) -> tuple[Dict[str, str], str]:
         a = cur_auth()
@@ -653,7 +678,7 @@ async def run_live_snatch(
         return {"addParam": json.dumps({"data": payload_data}, separators=(",", ":"))}, b_type
 
     async def poll_status(session: aiohttp.ClientSession, batch_type: str) -> tuple[str, str]:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + poll_timeout_sec
         await asyncio.sleep(0.05)
         while time.monotonic() < deadline:
             a = cur_auth()
@@ -669,14 +694,14 @@ async def run_live_snatch(
                     low = txt.lower()
                     if resp.status in (301, 302, 401, 403):
                         return "auth_fail", f"studentstatus HTTP {resp.status} 登录重定向"
+                    if resp.status >= 500:
+                        logger.warning("studentstatus HTTP %s, retrying...", resp.status)
+                        await asyncio.sleep(poll_interval)
+                        continue
                     if "<html" in low or "<!doctype html" in low:
                         if "统一身份认证" in txt or "cas" in low or "login" in low:
                             return "auth_fail", f"studentstatus HTTP {resp.status} 返回登录页"
                         logger.warning("studentstatus HTTP %s transient HTML, retrying...", resp.status)
-                        await asyncio.sleep(poll_interval)
-                        continue
-                    if resp.status >= 500:
-                        logger.warning("studentstatus HTTP %s, retrying...", resp.status)
                         await asyncio.sleep(poll_interval)
                         continue
                     j = json.loads(txt)
@@ -726,8 +751,16 @@ async def run_live_snatch(
         except Exception:
             return False
 
+    def jitter_delay() -> float:
+        return retry_base_sec * random.uniform(0.67, 1.33)
+
     started_all = time.monotonic()
-    connector = aiohttp.TCPConnector(limit=16, keepalive_timeout=60, ssl=True)
+    connector = aiohttp.TCPConnector(limit=max(16, max_inflight * 2), keepalive_timeout=60, ssl=True)
+    inflight_sem = asyncio.Semaphore(max_inflight)
+    consec_5xx = 0
+    overload_count = 0
+    rate_limit_count = 0
+
     async with aiohttp.ClientSession(connector=connector) as session:
         # 1. 实操倒计时待命阶段（精准对齐教务服务器时间 + 定时保活 + 提前5秒限超时预热）
         if mode == "live_arm" and target_begin:
@@ -739,7 +772,7 @@ async def run_live_snatch(
             last_ka = time.monotonic()
             warmed = False
             sync_desc = f"服务器偏差 {auth_mgr.server_offset_sec:+.3f}s" if auth_mgr.clock_synced else "未对时(按本机时钟)"
-            await send_log(f"已进入实操待命：目标 {target_begin}（{sync_desc}，提前 {pre_fire_sec}s 探路）")
+            await send_log(f"已进入实操待命：目标 {target_begin}（{sync_desc}，提前 {pre_fire_sec}s 探路，保活每 {int(keep_alive_sec)}s）")
             while True:
                 rem = fire_ts - (time.time() + (auth_mgr.server_offset_sec if auth_mgr.clock_synced else 0.0))
                 if rem <= 0:
@@ -761,10 +794,20 @@ async def run_live_snatch(
                             )
                 await asyncio.sleep(0.25 if rem > 5 else 0.02)
 
-        # 2. 按优先级串行队列执行，并按 batch_code 独立维护开闸状态与未开放保护（避免多批次混合死循环）
+        win_desc = "全量" if window_size == 0 else str(window_size)
+        wave_desc = "逐门严格校验 studentstatus.do" if strict_verify else "两波流(P1入队直推 + Wave 2 courseResult.do 总对账)"
+        rounds_desc = "不限" if max_rounds == 0 else str(max_rounds)
+        await send_log(
+            f"引擎启动：窗口={win_desc} × 对冲={hedge_count} (总在途上限 {max_inflight}) · "
+            f"超时 {req_timeout:.1f}s · 抖动重试 {int(retry_base_sec * 1000)}ms · 有效轮数={rounds_desc} · {wave_desc}"
+        )
+
+        # 2. 状态表（按组跟踪，按批次独立开闸保护，5xx/超时不消耗有效轮数）
         active_indices = [0] * len(groups)
-        done_flags = [False] * len(groups)
+        group_state = ["pending"] * len(groups)  # pending | queued_tentative | done_ok | done_fail | deferred
+        tentative_cids: List[str] = [""] * len(groups)
         attempts_count = [0] * len(groups)
+        biz_rounds = [0] * len(groups)
         gate_opened_by_batch: Dict[str, bool] = {}
         for g in groups:
             for cid in g:
@@ -774,272 +817,493 @@ async def run_live_snatch(
         not_open_since: Dict[str, float] = {}
         closed_batches: set[str] = set()
         auth_dead = False
-        max_rounds = 4 if mode == "live_single" else 60
+        last_verified_ids: List[str] = []
+        verified_emitted = False
+
+        async def emit_step(gi: int, cid: str, rank: int, phase: str, detail: str = "", ms: Optional[int] = None):
+            payload: Dict[str, Any] = {
+                "type": "step",
+                "group": groups[gi][0],
+                "cid": cid,
+                "rank": rank,
+                "phase": phase,
+                "detail": detail,
+                "attempts": attempts_count[gi],
+                "live": True,
+                "overload_count": overload_count,
+                "rate_limit_count": rate_limit_count,
+            }
+            if ms is not None:
+                payload["ms"] = ms
+            with contextlib.suppress(ConnectionError):
+                await ws.send_json(payload)
 
         async def defer_batch_groups(bc: str, detail: str, ms: int):
             closed_batches.add(bc)
             for idx_g, grp in enumerate(groups):
-                if done_flags[idx_g]:
+                if group_state[idx_g] != "pending":
                     continue
                 cur_idx = active_indices[idx_g]
                 if cur_idx < len(grp) and batch_code_of(grp[cur_idx]) == bc:
-                    done_flags[idx_g] = True
-                    await ws.send_json({
-                        "type": "step", "group": grp[0], "cid": grp[cur_idx], "rank": cur_idx + 1,
-                        "phase": "批次未开放", "detail": detail,
-                        "attempts": attempts_count[idx_g], "ms": ms, "live": True,
-                    })
+                    group_state[idx_g] = "deferred"
+                    await emit_step(idx_g, grp[cur_idx], cur_idx + 1, "批次未开放", detail, ms)
 
-        async def submit_cid(g_idx: int, rank: int, cid: str) -> tuple[str, str, int]:
+        async def post_volunteer_once(cid: str, force_close: bool = False) -> tuple[str, str, str, int, int]:
+            """发送单次 volunteer.do，执行源站 5xx 三条铁律（先于 HTML 登录检测拦截 >=500）。"""
             t0 = time.monotonic()
-            attempts_count[g_idx] += 1
             form_data, b_type = build_form(cid)
             a = cur_auth()
-            await ws.send_json({
-                "type": "step", "group": groups[g_idx][0], "cid": cid, "rank": rank,
-                "phase": "实操入队中", "attempts": attempts_count[g_idx], "live": True,
-            })
-            try:
-                async with session.post(
-                    VOLUNTEER_URL,
-                    data=form_data,
-                    headers=a.build_headers(b_type),
-                    timeout=aiohttp.ClientTimeout(total=req_timeout),
-                    allow_redirects=False,
-                ) as resp:
-                    raw_text = await resp.text()
-                    http_status = resp.status
-            except asyncio.TimeoutError:
-                return "retry", "请求超时", round((time.monotonic() - t0) * 1000)
-            except Exception as e:
-                return "retry", f"网络异常: {e}", round((time.monotonic() - t0) * 1000)
+            headers = a.build_headers(b_type)
+            if force_close:
+                headers["Connection"] = "close"
+            async with inflight_sem:
+                try:
+                    async with session.post(
+                        VOLUNTEER_URL,
+                        data=form_data,
+                        headers=headers,
+                        timeout=aiohttp.ClientTimeout(total=req_timeout),
+                        allow_redirects=False,
+                    ) as resp:
+                        raw_text = await resp.text()
+                        http_status = resp.status
+                except asyncio.TimeoutError:
+                    return "overload", "", f"请求超时(>{req_timeout:.1f}s)", 0, round((time.monotonic() - t0) * 1000)
+                except Exception as e:
+                    return "overload", "", f"网络异常: {e}", 0, round((time.monotonic() - t0) * 1000)
 
+            ms = round((time.monotonic() - t0) * 1000)
             if http_status in (301, 302, 401, 403):
-                return "auth_fail", f"HTTP {http_status} 登录重定向", round((time.monotonic() - t0) * 1000)
-            if "<html" in raw_text.lower() or "<!doctype html" in raw_text.lower():
-                if "统一身份认证" in raw_text or "cas" in raw_text.lower() or "login" in raw_text.lower():
-                    return "auth_fail", f"HTTP {http_status} 登录重定向", round((time.monotonic() - t0) * 1000)
-                return "retry", f"HTTP {http_status} 服务端拥挤", round((time.monotonic() - t0) * 1000)
+                return "auth_fail", str(http_status), f"HTTP {http_status} 登录重定向", http_status, ms
+            if http_status == 429:
+                return "rate_limit", "429", "HTTP 429 云防护限流", 429, ms
+            if http_status >= 500:
+                return "overload", str(http_status), f"HTTP {http_status} 源站过载", http_status, ms
+
+            low = raw_text.lower()
+            if "<html" in low or "<!doctype html" in low:
+                if "统一身份认证" in raw_text or "cas" in low or "login" in low:
+                    return "auth_fail", str(http_status), f"HTTP {http_status} 登录页重定向", http_status, ms
+                return "overload", str(http_status), f"HTTP {http_status} 网关/源站拥挤 HTML", http_status, ms
 
             try:
                 rj = json.loads(raw_text)
                 code = str(rj.get("code", ""))
                 msg = str(rj.get("msg") or "")
             except Exception:
-                return "retry", "非 JSON 响应", round((time.monotonic() - t0) * 1000)
-
-            await send_log(f"[{courses[cid].get('course_name', cid)}] volunteer.do HTTP {http_status} code={code} {msg[:60]}")
+                return "overload", str(http_status), f"HTTP {http_status} 非 JSON 响应", http_status, ms
 
             if code == "1":
-                await ws.send_json({
-                    "type": "step", "group": groups[g_idx][0], "cid": cid, "rank": rank,
-                    "phase": "队列确认中...", "attempts": attempts_count[g_idx], "live": True,
-                })
-                p_code, p_msg = await poll_status(session, b_type)
-                ms = round((time.monotonic() - t0) * 1000)
-                await send_log(f"[{courses[cid].get('course_name', cid)}] studentstatus.do code={p_code} {p_msg[:60]} ({ms}ms)")
-                if p_code == "1":
-                    return "success", p_msg or "队列确认成功", ms
-                if p_code == "auth_fail":
-                    return "auth_fail", p_msg, ms
-                if p_code == "-1":
-                    kind, reason = snatcher.classify_message(p_code, p_msg, snatch_strategy)
-                    if kind == "already":
-                        return "success", reason, ms
-                    if kind == "full":
-                        return "full", reason, ms
-                    if kind == "hard_fail":
-                        return "hard_fail", reason, ms
-                    if kind == "auth_fail":
-                        return "auth_fail", reason, ms
-                    return "retry", reason, ms
-                return "retry", p_msg, ms
-
-            ms = round((time.monotonic() - t0) * 1000)
+                return "queued", code, msg or "添加选课成功", http_status, ms
             kind, reason = snatcher.classify_message(code, msg, snatch_strategy)
+            return kind, code, reason, http_status, ms
+
+        decisive_kinds = {"queued", "already", "full", "hard_fail", "not_open", "auth_fail", "rate_limit"}
+
+        async def submit_cid(g_idx: int, rank: int, cid: str) -> tuple[str, str, int]:
+            nonlocal consec_5xx, overload_count, rate_limit_count
+            t0 = time.monotonic()
+            attempts_count[g_idx] += 1
+            b_type = batch_type_of(cid)
+            await emit_step(g_idx, cid, rank, f"实操发包中{f' (×{hedge_count})' if hedge_count > 1 else ''}")
+
+            force_close = consec_5xx >= 3
+            if force_close:
+                consec_5xx = 0
+
+            if hedge_count <= 1:
+                kind, code, detail, http_status, ms = await post_volunteer_once(cid, force_close=force_close)
+            else:
+                async def _hedged_probe(idx_p: int):
+                    if idx_p > 0 and stagger_sec > 0:
+                        await asyncio.sleep(idx_p * stagger_sec)
+                    return await post_volunteer_once(cid, force_close=(force_close or idx_p > 0 and consec_5xx >= 2))
+
+                tasks = [asyncio.create_task(_hedged_probe(i)) for i in range(hedge_count)]
+                pending_t = set(tasks)
+                winner = None
+                fallback = None
+                try:
+                    while pending_t:
+                        done_t, pending_t = await asyncio.wait(pending_t, return_when=asyncio.FIRST_COMPLETED)
+                        for dt in done_t:
+                            res = dt.result()
+                            if res[0] in decisive_kinds:
+                                winner = res
+                                break
+                            # 优先保留真正到达业务层的 busy/retry 结果，其次 overload
+                            if fallback is None or (fallback[0] == "overload" and res[0] != "overload"):
+                                fallback = res
+                        if winner is not None:
+                            break
+                finally:
+                    for pt in pending_t:
+                        pt.cancel()
+                    if pending_t:
+                        await asyncio.gather(*pending_t, return_exceptions=True)
+                kind, code, detail, http_status, ms = winner if winner is not None else fallback  # type: ignore[misc]
+
+            cname = courses[cid].get("course_name", cid)
+            if kind == "overload":
+                consec_5xx += 1
+                overload_count += 1
+                if attempts_count[g_idx] <= 2 or overload_count % 5 == 0:
+                    await send_log(f"[{cname}] 源站拥挤({detail}) · 累计5xx/超时 {overload_count} 次，不扣有效轮数")
+                return "overload", detail, ms
+            if kind == "rate_limit":
+                consec_5xx += 1
+                rate_limit_count += 1
+                await send_log(f"⚠ [{cname}] 触发 HTTP 429 云防护限流！自动暂停 1s 避让（累计 429: {rate_limit_count}）")
+                return "rate_limit", detail, ms
+
+            consec_5xx = 0
+            await send_log(f"[{cname}] volunteer.do HTTP {http_status} code={code} {detail[:60]}")
+
+            if kind == "queued":
+                if not strict_verify:
+                    return "queued_tentative", detail or "添加选课成功(已入队)", ms
+                await emit_step(g_idx, cid, rank, "队列确认中...")
+                p_code, p_msg = await poll_status(session, b_type)
+                total_ms = round((time.monotonic() - t0) * 1000)
+                await send_log(f"[{cname}] studentstatus.do code={p_code} {p_msg[:60]} ({total_ms}ms)")
+                if p_code == "1":
+                    return "success", p_msg or "队列确认成功", total_ms
+                if p_code == "auth_fail":
+                    return "auth_fail", p_msg, total_ms
+                if p_code == "-1":
+                    p_kind, p_reason = snatcher.classify_message(p_code, p_msg, snatch_strategy)
+                    if p_kind == "already":
+                        return "success", p_reason, total_ms
+                    if p_kind in ("full", "hard_fail", "auth_fail"):
+                        return p_kind, p_reason, total_ms
+                    return "retry", p_reason, total_ms
+                return "retry", p_msg, total_ms
+
             if kind == "already":
-                return "success", reason, ms
-            if kind == "auth_fail":
-                return "auth_fail", reason, ms
-            if kind == "not_open":
-                return "not_open", reason, ms
+                return "success", detail, ms
+            if kind in ("auth_fail", "not_open", "full", "hard_fail"):
+                return kind, detail, ms
             if kind == "busy":
-                await poll_status(session, b_type)
-                return "retry", reason, ms
-            if kind == "full":
-                return "full", reason, ms
-            if kind == "hard_fail":
-                return "hard_fail", reason, ms
-            return "retry", reason, ms
+                if strict_verify:
+                    await poll_status(session, b_type)
+                return "busy", detail, ms
+            return "retry", detail, ms
 
         def fail_phase(outcome: str, has_next: bool) -> str:
             if outcome == "full":
                 return "满员切备选" if has_next else "实操未中"
             return "失败切备选" if has_next else "实操失败"
 
-        round_num = 0
-        while round_num < max_rounds and not auth_dead:
-            pending = [i for i, d in enumerate(done_flags) if not d]
-            if not pending:
-                break
+        async def fetch_selected_with_retry(target_batches: List[tuple[str, str]], retries: int = 4) -> tuple[bool, set[str]]:
+            """拉取官方 courseResult.do，遇 5xx/超时自动短重试，绝不因查表抖动误判未选。"""
+            seen_ids: set[str] = set()
+            all_ok = True
+            for bc, bt in target_batches:
+                ok_one = False
+                last_err = ""
+                for attempt in range(retries):
+                    try:
+                        items = await asyncio.to_thread(jnu_auth.fetch_selected_courses, cur_auth(), bc, bt)
+                        for it in items:
+                            sid = str(it.get("teachingClassID") or it.get("teachingClassId") or "")
+                            if sid:
+                                seen_ids.add(sid)
+                        ok_one = True
+                        break
+                    except Exception as exc:
+                        last_err = str(exc)
+                        if "302" in last_err or "401" in last_err or "403" in last_err or "登录" in last_err:
+                            if not await try_hot_refresh():
+                                break
+                        if attempt + 1 < retries:
+                            await asyncio.sleep(0.35)
+                if not ok_one:
+                    all_ok = False
+                    await send_log(f"courseResult.do 核验批次 {bc[:8] or '默认'} 失败: {last_err}")
+            return all_ok, seen_ids
 
-            # 开闸探路阶段：仅针对首个待处理组所属批次（若其尚未开闸）
-            first_gi = pending[0]
-            first_idx = active_indices[first_gi]
-            first_cid = groups[first_gi][first_idx]
-            first_bc = batch_code_of(first_cid)
-            if not gate_opened_by_batch.get(first_bc, False):
-                outcome, detail, ms = await submit_cid(first_gi, first_idx + 1, first_cid)
+        async def run_gate_probe_if_needed() -> None:
+            """live_arm 模式下先用最高优先级单课探路，确认该批次真正开闸后再放行滚动窗口。"""
+            nonlocal auth_dead
+            while not auth_dead:
+                pending = [i for i, st_g in enumerate(group_state) if st_g == "pending"]
+                if not pending:
+                    return
+                gi = pending[0]
+                idx = active_indices[gi]
+                if idx >= len(groups[gi]):
+                    group_state[gi] = "done_fail"
+                    continue
+                cid = groups[gi][idx]
+                bc = batch_code_of(cid)
+                if gate_opened_by_batch.get(bc, False):
+                    return
+                outcome, detail, ms = await submit_cid(gi, idx + 1, cid)
                 if outcome == "not_open":
-                    not_open_counts[first_bc] = not_open_counts.get(first_bc, 0) + 1
-                    not_open_since.setdefault(first_bc, time.monotonic())
-                    await ws.send_json({
-                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
-                        "phase": "探路：尚未开闸", "detail": detail, "attempts": attempts_count[first_gi], "ms": ms, "live": True,
-                    })
+                    not_open_counts[bc] = not_open_counts.get(bc, 0) + 1
+                    not_open_since.setdefault(bc, time.monotonic())
+                    await emit_step(gi, cid, idx + 1, "探路：尚未开闸", detail, ms)
                     if (
-                        not_open_counts[first_bc] >= max_not_open_probes
-                        or (time.monotonic() - not_open_since[first_bc]) >= max_not_open_sec
+                        not_open_counts[bc] >= max_not_open_probes
+                        or (time.monotonic() - not_open_since[bc]) >= max_not_open_sec
                     ):
-                        await send_log(f"批次 {first_bc[:8] or '默认'} 持续未开放（已探路 {not_open_counts[first_bc]} 次），已自动延后退出探路")
-                        await defer_batch_groups(first_bc, f"批次未开放(探路超限): {detail}", ms)
+                        await send_log(f"批次 {bc[:8] or '默认'} 持续未开放（已探路 {not_open_counts[bc]} 次），已自动延后退出探路")
+                        await defer_batch_groups(bc, f"批次未开放(探路超限): {detail}", ms)
                         continue
                     await asyncio.sleep(pre_probe_interval)
                     continue
                 if outcome == "auth_fail":
                     if not await try_hot_refresh():
                         auth_dead = True
-                        break
+                        return
                     continue
-                if outcome == "retry":
-                    # 探路遇到超时/502 绝不提前破闸，保持探路并回传状态
-                    await ws.send_json({
-                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
-                        "phase": f"探路重试 ({detail[:14]})", "detail": detail,
-                        "attempts": attempts_count[first_gi], "ms": ms, "live": True,
-                    })
-                    await asyncio.sleep(pre_probe_interval)
+                if outcome == "rate_limit":
+                    await emit_step(gi, cid, idx + 1, "探路 429 限流暂停 1s", detail, ms)
+                    await asyncio.sleep(1.0)
                     continue
-                # 仅在明确收到业务结果（success / full / hard_fail）时标记该批次已开闸
-                gate_opened_by_batch[first_bc] = True
-                if outcome == "success":
-                    done_flags[first_gi] = True
-                    await ws.send_json({
-                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
-                        "phase": "实操成功 ✓", "detail": detail, "attempts": attempts_count[first_gi], "ms": ms, "live": True,
-                    })
-                elif outcome in ("full", "hard_fail"):
-                    active_indices[first_gi] += 1
-                    has_next = active_indices[first_gi] < len(groups[first_gi])
-                    if not has_next:
-                        done_flags[first_gi] = True
-                    await ws.send_json({
-                        "type": "step", "group": groups[first_gi][0], "cid": first_cid, "rank": first_idx + 1,
-                        "phase": fail_phase(outcome, has_next),
-                        "detail": detail, "attempts": attempts_count[first_gi], "ms": ms, "live": True,
-                    })
-                continue
+                if outcome in ("overload", "retry", "busy"):
+                    # 探路遇到超时/5xx 绝不提前破闸，保持探路并回传状态
+                    await emit_step(gi, cid, idx + 1, f"探路重试 ({detail[:14]})", detail, ms)
+                    await asyncio.sleep(jitter_delay() if outcome == "overload" else pre_probe_interval)
+                    continue
 
-            round_num += 1
-            any_progress = False
-            for gi in pending:
-                while not done_flags[gi]:
-                    idx = active_indices[gi]
-                    if idx >= len(groups[gi]):
-                        done_flags[gi] = True
-                        break
-                    cid = groups[gi][idx]
-                    bc = batch_code_of(cid)
-                    if bc in closed_batches:
-                        done_flags[gi] = True
-                        await ws.send_json({
-                            "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                            "phase": "批次未开放", "detail": "该批次未开放已延后",
-                            "attempts": attempts_count[gi], "ms": 0, "live": True,
-                        })
-                        break
-                    outcome, detail, ms = await submit_cid(gi, idx + 1, cid)
-                    if outcome == "success":
-                        gate_opened_by_batch[bc] = True
-                        done_flags[gi] = True
-                        any_progress = True
-                        await ws.send_json({
-                            "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                            "phase": "实操成功 ✓", "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
-                        })
-                        break
-                    if outcome in ("full", "hard_fail"):
-                        gate_opened_by_batch[bc] = True
-                        active_indices[gi] += 1
-                        any_progress = True
-                        has_next = active_indices[gi] < len(groups[gi])
-                        if not has_next:
-                            done_flags[gi] = True
-                        await ws.send_json({
-                            "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                            "phase": fail_phase(outcome, has_next),
-                            "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
-                        })
-                        continue
-                    if outcome == "auth_fail":
-                        if await try_hot_refresh():
+                # 明确收到业务结果（queued_tentative / success / full / hard_fail）→ 标记该批次开闸！
+                gate_opened_by_batch[bc] = True
+                if outcome == "success":
+                    group_state[gi] = "done_ok"
+                    await emit_step(gi, cid, idx + 1, "实操成功 ✓", detail, ms)
+                elif outcome == "queued_tentative":
+                    group_state[gi] = "queued_tentative"
+                    tentative_cids[gi] = cid
+                    await emit_step(gi, cid, idx + 1, "已入队(待总对账)", detail, ms)
+                elif outcome in ("full", "hard_fail"):
+                    active_indices[gi] += 1
+                    has_next = active_indices[gi] < len(groups[gi])
+                    if not has_next:
+                        group_state[gi] = "done_fail"
+                    await emit_step(gi, cid, idx + 1, fail_phase(outcome, has_next), detail, ms)
+                return
+
+        async def run_rolling_window() -> None:
+            """自定义滚动窗口并发引擎：任意槽位完成/入队立即从优先队列顶进下一门课。"""
+            nonlocal auth_dead
+            pending_list = [i for i, st_g in enumerate(group_state) if st_g == "pending"]
+            if not pending_list or auth_dead:
+                return
+            ready_q: deque[int] = deque(pending_list)
+            eff_win = len(pending_list) if window_size == 0 else min(window_size, len(pending_list))
+            if mode == "live_single":
+                eff_win = 1
+
+            async def worker(w_idx: int):
+                nonlocal auth_dead
+                if w_idx > 0 and stagger_sec > 0:
+                    await asyncio.sleep(w_idx * stagger_sec)
+                while ready_q and not auth_dead:
+                    gi = ready_q.popleft()
+                    while group_state[gi] == "pending" and not auth_dead:
+                        idx = active_indices[gi]
+                        if idx >= len(groups[gi]):
+                            group_state[gi] = "done_fail"
+                            break
+                        cid = groups[gi][idx]
+                        bc = batch_code_of(cid)
+                        if bc in closed_batches:
+                            group_state[gi] = "deferred"
+                            await emit_step(gi, cid, idx + 1, "批次未开放", "该批次未开放已延后", 0)
+                            break
+
+                        outcome, detail, ms = await submit_cid(gi, idx + 1, cid)
+
+                        if outcome == "success":
+                            gate_opened_by_batch[bc] = True
+                            group_state[gi] = "done_ok"
+                            await emit_step(gi, cid, idx + 1, "实操成功 ✓", detail, ms)
+                            break
+                        if outcome == "queued_tentative":
+                            gate_opened_by_batch[bc] = True
+                            group_state[gi] = "queued_tentative"
+                            tentative_cids[gi] = cid
+                            await emit_step(gi, cid, idx + 1, "已入队(待总对账)", detail, ms)
+                            break
+                        if outcome in ("full", "hard_fail"):
+                            gate_opened_by_batch[bc] = True
+                            active_indices[gi] += 1
+                            biz_rounds[gi] = 0
+                            has_next = active_indices[gi] < len(groups[gi])
+                            if not has_next:
+                                group_state[gi] = "done_fail"
+                            await emit_step(gi, cid, idx + 1, fail_phase(outcome, has_next), detail, ms)
                             continue
-                        auth_dead = True
-                        break
-                    if outcome == "not_open":
-                        gate_opened_by_batch[bc] = False
-                        not_open_counts[bc] = not_open_counts.get(bc, 0) + 1
-                        not_open_since.setdefault(bc, time.monotonic())
-                        await ws.send_json({
-                            "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                            "phase": "尚未开闸", "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
-                        })
-                        other_open = any(v for k, v in gate_opened_by_batch.items() if k != bc)
-                        limit = min(6, max_not_open_probes) if other_open else max_not_open_probes
-                        if not_open_counts[bc] >= limit or (time.monotonic() - not_open_since[bc]) >= max_not_open_sec:
-                            await send_log(f"批次 {bc[:8] or '默认'} 尚未开放，已标记延后以避免阻塞其余批次")
-                            await defer_batch_groups(bc, f"批次未开放(已延后): {detail}", ms)
-                        break
-                    await ws.send_json({
-                        "type": "step", "group": groups[gi][0], "cid": cid, "rank": idx + 1,
-                        "phase": f"重试中 ({detail[:16]})", "detail": detail, "attempts": attempts_count[gi], "ms": ms, "live": True,
-                    })
-                    break
-                if auth_dead:
-                    break
+                        if outcome == "auth_fail":
+                            if await try_hot_refresh():
+                                continue
+                            auth_dead = True
+                            break
+                        if outcome == "rate_limit":
+                            # 429 限流不扣有效轮数，暂停 1s
+                            await emit_step(gi, cid, idx + 1, "429 限流暂停 1s", detail, ms)
+                            await asyncio.sleep(1.0)
+                            continue
+                        if outcome == "overload":
+                            # 铁律 2：5xx / 超时不消耗 max_rounds，抖动短间隔直接重打
+                            await emit_step(gi, cid, idx + 1, f"源站拥挤重打 ({detail[:14]})", detail, ms)
+                            await asyncio.sleep(jitter_delay())
+                            continue
+                        if outcome == "not_open":
+                            gate_opened_by_batch[bc] = False
+                            not_open_counts[bc] = not_open_counts.get(bc, 0) + 1
+                            not_open_since.setdefault(bc, time.monotonic())
+                            await emit_step(gi, cid, idx + 1, "尚未开闸", detail, ms)
+                            other_open = any(v for k, v in gate_opened_by_batch.items() if k != bc)
+                            limit = min(6, max_not_open_probes) if other_open else max_not_open_probes
+                            if not_open_counts[bc] >= limit or (time.monotonic() - not_open_since[bc]) >= max_not_open_sec:
+                                await send_log(f"批次 {bc[:8] or '默认'} 尚未开放，已标记延后以避免阻塞其余批次")
+                                await defer_batch_groups(bc, f"批次未开放(已延后): {detail}", ms)
+                                break
+                            await asyncio.sleep(pre_probe_interval)
+                            continue
+
+                        # busy / retry（有效业务重试，计入 max_rounds）
+                        biz_rounds[gi] += 1
+                        await emit_step(gi, cid, idx + 1, f"重试中 ({detail[:16]})", detail, ms)
+                        if max_rounds > 0 and biz_rounds[gi] >= max_rounds:
+                            group_state[gi] = "done_fail"
+                            await emit_step(gi, cid, idx + 1, "达到轮数上限", f"已达最大有效轮数({max_rounds}): {detail}", ms)
+                            break
+                        await asyncio.sleep(jitter_delay())
+                        # 捡漏模式轮询多门课时轮转队尾，避免单门独占槽位
+                        if snatch_strategy == "leak" and ready_q:
+                            ready_q.append(gi)
+                            break
+
+            await asyncio.gather(*(worker(i) for i in range(eff_win)))
+
+        # 3. 执行波次循环（Wave 1 极速推进 → Wave 2 统一 courseResult.do 总对账，漏单自动切 P2 再跑一轮）
+        for wave_cycle in range(1, 4):
             if auth_dead:
                 break
-            if not any_progress and round_num < max_rounds:
-                await asyncio.sleep(0.15)
+            if mode == "live_arm" and wave_cycle == 1:
+                await run_gate_probe_if_needed()
+                if auth_dead:
+                    break
 
-        # 3. 战后自动拉取官方最终已选课表核验
-        verified_ids: List[str] = []
-        if not auth_dead and auth_mgr.student_data and auth_mgr.auth:
-            batches = jnu_auth.get_selectable_batches(auth_mgr.student_data)
-            verify_ok = True
-            for b in batches:
-                try:
-                    items = await asyncio.to_thread(
-                        jnu_auth.fetch_selected_courses,
-                        auth_mgr.auth,
-                        b["code"],
-                        str(b.get("typeCode") or "02"),
+            await run_rolling_window()
+            if auth_dead:
+                break
+
+            tentative_groups = [i for i, st_g in enumerate(group_state) if st_g == "queued_tentative"]
+            if strict_verify or not tentative_groups:
+                break
+
+            # Wave 2：统一查 courseResult.do 总对账（含 5xx 重试 + 慢消化复查防误切 P2）
+            with contextlib.suppress(ConnectionError):
+                await ws.send_json({"type": "wave", "wave": 2, "cycle": wave_cycle, "tentative": len(tentative_groups)})
+            await send_log(
+                f"Wave 1 完成（{len(tentative_groups)} 门已入队），等待 {reconcile_wait_sec:.1f}s 后调 courseResult.do 总对账..."
+            )
+            if reconcile_wait_sec > 0:
+                await asyncio.sleep(reconcile_wait_sec)
+
+            batch_pairs_set: set[tuple[str, str]] = set()
+            for gi in tentative_groups:
+                tcid = tentative_cids[gi]
+                bc = batch_code_of(tcid)
+                bt = batch_type_of(tcid)
+                if bc:
+                    batch_pairs_set.add((bc, bt))
+            if not batch_pairs_set and auth_mgr.student_data:
+                for b in jnu_auth.get_selectable_batches(auth_mgr.student_data):
+                    batch_pairs_set.add((b["code"], str(b.get("typeCode") or "02")))
+            target_batches = sorted(batch_pairs_set)
+
+            ok1, sel_ids = await fetch_selected_with_retry(target_batches)
+            if sel_ids or ok1:
+                last_verified_ids = sorted(sel_ids)
+                verified_emitted = True
+                with contextlib.suppress(ConnectionError):
+                    await ws.send_json({"type": "verified", "class_ids": last_verified_ids})
+
+            for gi in tentative_groups:
+                tcid = tentative_cids[gi]
+                if tcid in sel_ids:
+                    group_state[gi] = "done_ok"
+                    idx = active_indices[gi]
+                    await emit_step(gi, tcid, idx + 1, "实操成功 ✓", "Wave 2 官方课表总对账确认落袋")
+
+            still_missing = [gi for gi in tentative_groups if group_state[gi] == "queued_tentative"]
+            if still_missing and ok1:
+                await send_log(
+                    f"初次对账有 {len(still_missing)} 门暂未出现在课表，{reconcile_recheck_sec:.1f}s 后复查一次 courseResult.do（防队列消化延迟）..."
+                )
+                if reconcile_recheck_sec > 0:
+                    await asyncio.sleep(reconcile_recheck_sec)
+                ok2, sel_ids2 = await fetch_selected_with_retry(target_batches)
+                sel_ids |= sel_ids2
+                if sel_ids2 or ok2:
+                    last_verified_ids = sorted(sel_ids)
+                    verified_emitted = True
+                    with contextlib.suppress(ConnectionError):
+                        await ws.send_json({"type": "verified", "class_ids": last_verified_ids})
+                for gi in list(still_missing):
+                    tcid = tentative_cids[gi]
+                    if tcid in sel_ids:
+                        group_state[gi] = "done_ok"
+                        idx = active_indices[gi]
+                        await emit_step(gi, tcid, idx + 1, "实操成功 ✓", "Wave 2 复查确认已落袋")
+                still_missing = [gi for gi in tentative_groups if group_state[gi] == "queued_tentative"]
+                if not ok2:
+                    ok1 = False
+
+            if not still_missing:
+                await send_log("Wave 2 总对账完成：全部入队课程均已确认落袋 ✓")
+                break
+
+            if not ok1:
+                await send_log("⚠ courseResult.do 连续异常无法完成复核，保留已入队状态，请稍后手动点击「核验已选」")
+                break
+
+            promoted = 0
+            for gi in still_missing:
+                tcid = tentative_cids[gi]
+                old_idx = active_indices[gi]
+                active_indices[gi] += 1
+                biz_rounds[gi] = 0
+                if active_indices[gi] < len(groups[gi]):
+                    group_state[gi] = "pending"
+                    tentative_cids[gi] = ""
+                    promoted += 1
+                    await emit_step(
+                        gi, tcid, old_idx + 1, "复核未落袋，切备选",
+                        "Wave 2 课表未见该班，自动激活同组备选补抢",
                     )
-                    for it in items:
-                        sid = str(it.get("teachingClassID") or it.get("teachingClassId") or "")
-                        if sid:
-                            verified_ids.append(sid)
-                except Exception as exc:
-                    verify_ok = False
-                    await send_log(f"官方课表核验失败({b.get('name', b['code'])}): {exc}")
-            if verify_ok or verified_ids:
-                await ws.send_json({"type": "verified", "class_ids": verified_ids})
+                else:
+                    group_state[gi] = "done_fail"
+                    await emit_step(
+                        gi, tcid, old_idx + 1, "复核未落袋",
+                        "入队后复核未落袋(可能满员或冲突)，无更多备选",
+                    )
+            if promoted == 0:
+                break
+            await send_log(f"Wave 2 发现 {promoted} 门未落袋，已自动激活备选发起补抢！")
 
-    await ws.send_json({
-        "type": "done",
-        "live": True,
-        "ms": round((time.monotonic() - started_all) * 1000),
-    })
+        # 4. 战后自动拉取官方最终已选课表核验（若尚未拉取或严格模式）
+        if not auth_dead and auth_mgr.student_data and auth_mgr.auth and (not verified_emitted or strict_verify):
+            batches = jnu_auth.get_selectable_batches(auth_mgr.student_data)
+            b_pairs = [(b["code"], str(b.get("typeCode") or "02")) for b in batches]
+            ok_v, ver_set = await fetch_selected_with_retry(b_pairs, retries=2)
+            if ok_v or ver_set:
+                with contextlib.suppress(ConnectionError):
+                    await ws.send_json({"type": "verified", "class_ids": sorted(ver_set)})
+
+    with contextlib.suppress(ConnectionError):
+        await ws.send_json({
+            "type": "done",
+            "live": True,
+            "overload_count": overload_count,
+            "rate_limit_count": rate_limit_count,
+            "ms": round((time.monotonic() - started_all) * 1000),
+        })
 
 
 def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path: Path = CURL_FILE) -> web.Application:

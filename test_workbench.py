@@ -50,8 +50,8 @@ class BackendUnitTests(unittest.TestCase):
         self.assertEqual(snatcher.classify_message("-1", "已选学分超出上限", "sprint")[0], "hard_fail")
         self.assertEqual(snatcher.classify_message("-1", "已选人数已满", "sprint")[0], "full")
         self.assertEqual(snatcher.classify_message("-1", "已选人数已满", "leak")[0], "retry")
-        # 精确的重复选课短语才判为 already
-        for phrase in ("该课程已选", "您已选择该课程", "不能重复选课", "重复选课", "已经选过", "已选该课程"):
+        # 精确的重复选课短语才判为 already（含实拍短语“存在选课结果”）
+        for phrase in ("该课程已经存在选课结果中", "该课程已选", "您已选择该课程", "不能重复选课", "重复选课", "已经选过", "已选该课程"):
             self.assertEqual(snatcher.classify_message("-1", phrase, "sprint")[0], "already", phrase)
 
     def test_resolve_tasks_uses_catalog_campus(self):
@@ -244,6 +244,7 @@ class WorkbenchTests(AioHTTPTestCase):
         self.catalog_path.write_text(json.dumps(dict(batches=[], updated_at="test", courses={
             "1": {"class_id": "1", "course_name": "课A", "selected": "4", "capacity": "4", "batch_code": "B1", "batch_type": "02", "teaching_class_type": "FANKC", "campus": "2"},
             "2": {"class_id": "2", "course_name": "课B", "selected": "1", "capacity": "4", "batch_code": "B2", "batch_type": "02", "teaching_class_type": "FANKC", "campus": "2"},
+            "3": {"class_id": "3", "course_name": "课C", "selected": "1", "capacity": "4", "batch_code": "B1", "batch_type": "02", "teaching_class_type": "FANKC", "campus": "2"},
         })), encoding="utf-8")
         return wb.create_app(self.state_path, self.catalog_path, self.root / "curl.txt")
 
@@ -261,7 +262,7 @@ class WorkbenchTests(AioHTTPTestCase):
     async def test_catalog_clock_and_time_sync(self):
         data = await (await self.client.get("/api/catalog")).json()
         self.assertNotIn("student", data)
-        self.assertEqual(len(data["courses"]), 2)
+        self.assertEqual(len(data["courses"]), 3)
         self.assertIsInstance((await (await self.client.get("/api/clock")).json())["now"], int)
 
         with patch.object(wb.jnu_auth, "sync_server_time_offset", return_value=(0.125, 24.5)):
@@ -476,6 +477,7 @@ class WorkbenchTests(AioHTTPTestCase):
                         "pre_probe_ms": 50,
                         "poll_ms": 30,
                         "max_not_open_probes": 5,
+                        "strict_verify": True,
                         "test_class_ids": {"2": "T_EXP_2"},
                     },
                 })
@@ -512,6 +514,231 @@ class WorkbenchTests(AioHTTPTestCase):
                 self.assertEqual(err2["type"], "error")
                 self.assertIn("互斥", err2["message"])
                 gate_ev.set()
+
+    async def test_two_wave_reconciliation_with_retry_and_p2_fallback(self):
+        """两波流测试：Wave 1 不阻塞 studentstatus.do；Wave 2 遇 500 重试且复查漏单后自动切 P2 补抢。"""
+        fake_auth = wb.jnu_auth.AuthContext(cookie="c=1", token="t1", student_code="2025000000", source="cdp")
+        fake_stu = {"code": "2025000000", "electiveBatchList": [{"code": "B1", "typeCode": "02", "canSelect": "1"}]}
+
+        def fake_refresh(mgr, source="auto", cdp_port=None, reload_tab=False):
+            mgr.auth = fake_auth
+            mgr.student_data = fake_stu
+            return {"connected": True, "source": "cdp", "error": "", "token_preview": "t1"}
+
+        calls = {"vol": [], "status": 0, "fetch": 0}
+
+        class FakeTwoWaveSession:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+            def post(self, url, data=None, **kw):
+                if url == wb.STATUS_URL:
+                    calls["status"] += 1
+                    return _FakeAioResp(200, json_body={"code": "1", "msg": "ok"})
+                cid = json.loads(data["addParam"])["data"]["teachingClassId"]
+                calls["vol"].append(cid)
+                return _FakeAioResp(200, json_body={"code": "1", "msg": "添加选课成功"})
+
+        def fake_fetch_selected(auth, bc, bt="02"):
+            calls["fetch"] += 1
+            if calls["fetch"] == 1:
+                raise RuntimeError("HTTP 500 源站抖动")
+            if "2" in calls["vol"]:
+                return [{"teachingClassID": "3"}, {"teachingClassID": "2"}]
+            # 模拟 cid=1 入队后实际满员未落袋，cid=3 正常落袋
+            return [{"teachingClassID": "3"}]
+
+        with patch.object(wb.AuthManager, "refresh", fake_refresh), \
+             patch.object(wb.aiohttp, "ClientSession", FakeTwoWaveSession), \
+             patch.object(wb.jnu_auth, "fetch_selected_courses", side_effect=fake_fetch_selected):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({
+                    "type": "snatch",
+                    "confirm_live": True,
+                    "groups": [["1", "2"], ["3"]],
+                    "options": {
+                        "mode": "live_now",
+                        "window_size": 3,
+                        "hedge_count": 1,
+                        "strict_verify": False,
+                        "reconcile_wait_ms": 10,
+                        "reconcile_recheck_ms": 10,
+                        "stagger_ms": 0,
+                    },
+                })
+                events = []
+                while True:
+                    m = await ws.receive_json(timeout=5)
+                    events.append(m)
+                    if m.get("type") == "done":
+                        break
+
+        self.assertEqual(calls["status"], 0, "两波流 Wave 1 不应阻塞调用 studentstatus.do")
+        self.assertIn("2", calls["vol"], "Wave 2 复核未落袋后应自动激活 P2(cid=2) 补抢")
+        ok_cids = {e["cid"] for e in events if e.get("type") == "step" and e.get("phase") == "实操成功 ✓"}
+        self.assertEqual(ok_cids, {"3", "2"})
+
+    async def test_5xx_storm_never_depletes_max_rounds_or_triggers_auth_fail_and_rotates_conn(self):
+        """5xx 三铁律测试：HTTP 500 含 login/cas 字样绝不误判掉线、不耗 max_rounds=2、连 3 次 5xx 带 Connection: close。"""
+        fake_auth = wb.jnu_auth.AuthContext(cookie="c=1", token="t1", student_code="2025000000", source="cdp")
+        fake_stu = {"code": "2025000000", "electiveBatchList": []}
+
+        def fake_refresh(mgr, source="auto", cdp_port=None, reload_tab=False):
+            mgr.auth = fake_auth
+            mgr.student_data = fake_stu
+            return {"connected": True, "source": "cdp", "error": "", "token_preview": "t1"}
+
+        seen_headers = []
+
+        class FakeStormSession:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+            def post(self, url, data=None, headers=None, **kw):
+                seen_headers.append(dict(headers or {}))
+                if len(seen_headers) <= 5:
+                    # 刻意在 500 页面中混入 login/cas 文本，验证先拦截 >=500 不误判 auth_fail
+                    return _FakeAioResp(500, text_body="<html><title>500 源站内部错误</title><!-- cas login --></html>")
+                return _FakeAioResp(200, json_body={"code": "1", "msg": "添加选课成功"})
+
+        with patch.object(wb.AuthManager, "refresh", fake_refresh), \
+             patch.object(wb.aiohttp, "ClientSession", FakeStormSession), \
+             patch.object(wb.jnu_auth, "fetch_selected_courses", return_value=[{"teachingClassID": "1"}]):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({
+                    "type": "snatch",
+                    "confirm_live": True,
+                    "groups": [["1"]],
+                    "options": {
+                        "mode": "live_now",
+                        "window_size": 1,
+                        "hedge_count": 1,
+                        "max_rounds": 2,
+                        "retry_ms": 20,
+                        "reconcile_wait_ms": 10,
+                    },
+                })
+                events = []
+                while True:
+                    m = await ws.receive_json(timeout=5)
+                    events.append(m)
+                    if m.get("type") == "done":
+                        break
+
+        self.assertEqual(len(seen_headers), 6)
+        self.assertEqual(seen_headers[3].get("Connection"), "close", "连续 3 次 5xx 后第 4 包应带 Connection: close")
+        done_ev = [e for e in events if e.get("type") == "done"][-1]
+        self.assertEqual(done_ev["overload_count"], 5)
+        self.assertTrue(any(e.get("phase") == "实操成功 ✓" for e in events if e.get("type") == "step"))
+
+    async def test_hedged_probes_race_and_rolling_window_cap(self):
+        """对冲竞速 + 滚动窗口上限测试：慢包不拖慢快包，同时并发窗口严格不超 window_size。"""
+        fake_auth = wb.jnu_auth.AuthContext(cookie="c=1", token="t1", student_code="2025000000", source="cdp")
+        fake_stu = {"code": "2025000000", "electiveBatchList": []}
+
+        def fake_refresh(mgr, source="auto", cdp_port=None, reload_tab=False):
+            mgr.auth = fake_auth
+            mgr.student_data = fake_stu
+            return {"connected": True, "source": "cdp", "error": "", "token_preview": "t1"}
+
+        # 1) 对冲竞速：第1包慢 1.5s，第2包 500，第3包立刻返回 code=1 -> 应 <0.5s 完成
+        probe_n = {"n": 0}
+
+        class _SlowResp:
+            def __init__(self, delay, resp):
+                self._delay = delay
+                self._resp = resp
+
+            async def __aenter__(self):
+                if self._delay:
+                    await asyncio.sleep(self._delay)
+                return self._resp
+
+            async def __aexit__(self, *a):
+                return False
+
+        class FakeHedgeSession:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+            def post(self, url, data=None, **kw):
+                probe_n["n"] += 1
+                if probe_n["n"] == 1:
+                    return _SlowResp(1.5, _FakeAioResp(200, json_body={"code": "1", "msg": "慢包"}))
+                if probe_n["n"] == 2:
+                    return _FakeAioResp(500, text_body="<html>500</html>")
+                return _FakeAioResp(200, json_body={"code": "1", "msg": "快包穿透"})
+
+        t0 = asyncio.get_running_loop().time()
+        with patch.object(wb.AuthManager, "refresh", fake_refresh), \
+             patch.object(wb.aiohttp, "ClientSession", FakeHedgeSession), \
+             patch.object(wb.jnu_auth, "fetch_selected_courses", return_value=[{"teachingClassID": "1"}]):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({
+                    "type": "snatch",
+                    "confirm_live": True,
+                    "groups": [["1"]],
+                    "options": {
+                        "mode": "live_now",
+                        "window_size": 1,
+                        "hedge_count": 3,
+                        "stagger_ms": 15,
+                        "reconcile_wait_ms": 10,
+                    },
+                })
+                while True:
+                    m = await ws.receive_json(timeout=5)
+                    if m.get("type") == "done":
+                        break
+        elapsed = asyncio.get_running_loop().time() - t0
+        self.assertLess(elapsed, 0.7, f"对冲应立刻采纳快包并取消慢包，实际耗时 {elapsed:.2f}s")
+
+        # 2) 滚动窗口上限：window_size=2 跑 3 门课，同时在途绝不超 2，且峰值确实达到 2
+        tracker = {"cur": 0, "peak": 0}
+
+        class _TrackedResp:
+            async def __aenter__(self):
+                tracker["cur"] += 1
+                tracker["peak"] = max(tracker["peak"], tracker["cur"])
+                await asyncio.sleep(0.05)
+                return _FakeAioResp(200, json_body={"code": "1", "msg": "添加选课成功"})
+
+            async def __aexit__(self, *a):
+                tracker["cur"] -= 1
+                return False
+
+        class FakeWindowSession:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+            def post(self, url, data=None, **kw):
+                return _TrackedResp()
+
+        with patch.object(wb.AuthManager, "refresh", fake_refresh), \
+             patch.object(wb.aiohttp, "ClientSession", FakeWindowSession), \
+             patch.object(wb.jnu_auth, "fetch_selected_courses", return_value=[{"teachingClassID": "1"}, {"teachingClassID": "2"}, {"teachingClassID": "3"}]):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({
+                    "type": "snatch",
+                    "confirm_live": True,
+                    "groups": [["1"], ["2"], ["3"]],
+                    "options": {
+                        "mode": "live_now",
+                        "window_size": 2,
+                        "hedge_count": 1,
+                        "stagger_ms": 0,
+                        "reconcile_wait_ms": 10,
+                    },
+                })
+                while True:
+                    m = await ws.receive_json(timeout=5)
+                    if m.get("type") == "done":
+                        break
+        self.assertEqual(tracker["peak"], 2)
 
     async def test_launch(self):
         with wb.bind(0) as first:

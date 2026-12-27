@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
@@ -278,7 +279,7 @@ def classify_message(code: str, msg: str, mode: str) -> Tuple[str, str]:
     if any(k in ml for k in ("冲突", "conflict", "学分", "上限", "超出上限", "不能选", "限制", "先修", "不满足", "不符合", "非本", "无权")):
         return "hard_fail", f"条件不符/冲突({code}): {m}"
 
-    if any(k in m for k in ("该课程已选", "您已选择该课程", "您已选该课程", "不能重复选课", "不能重复选", "重复选课", "已经选过", "已选该课程", "已选过该课", "已选此课")):
+    if any(k in m for k in ("存在选课结果", "已在选课结果", "该课程已选", "您已选择该课程", "您已选该课程", "不能重复选课", "不能重复选", "重复选课", "已经选过", "已选该课程", "已选过该课", "已选此课")):
         return "already", f"已选过({code}): {m}"
 
     if any(k in m for k in ("繁忙", "稍后", "超时", "拥挤", "限流", "异常")):
@@ -338,6 +339,8 @@ class JnuSnatcher:
         self.gate_opened_by_batch: Dict[str, bool] = {}
         self.auth_dead = False
         self._last_cdp_refresh = 0.0
+        self.consec_5xx = 0
+        self.overload_count = 0
 
     def is_gate_opened(self, batch_code: str) -> bool:
         return bool(self.gate_opened_by_batch.get(batch_code, False))
@@ -490,14 +493,14 @@ class JnuSnatcher:
                     low = txt.lower()
                     if resp.status in (301, 302, 401, 403):
                         return "auth_fail", f"studentstatus HTTP {resp.status} 登录重定向"
+                    if resp.status >= 500:
+                        logger.warning("studentstatus HTTP %s, retrying...", resp.status)
+                        await asyncio.sleep(cfg.STATUS_POLL_INTERVAL)
+                        continue
                     if "<html" in low or "<!doctype html" in low:
                         if "统一身份认证" in txt or "cas" in low or "login" in low:
                             return "auth_fail", f"studentstatus HTTP {resp.status} 返回登录页"
                         logger.warning("studentstatus HTTP %s transient HTML, retrying...", resp.status)
-                        await asyncio.sleep(cfg.STATUS_POLL_INTERVAL)
-                        continue
-                    if resp.status >= 500:
-                        logger.warning("studentstatus HTTP %s, retrying...", resp.status)
                         await asyncio.sleep(cfg.STATUS_POLL_INTERVAL)
                         continue
                     j = json.loads(txt)
@@ -532,33 +535,60 @@ class JnuSnatcher:
             return "success", f"[DRY-RUN] 演练包构造无误 ({task.teaching_class_type})"
 
         form_data = task.build_form_data(self.auth.student_code)
+        req_headers = self._headers_for(task.batch_type)
+        if self.consec_5xx >= 3:
+            req_headers["Connection"] = "close"
+            self.consec_5xx = 0
         try:
             async with session.post(
                 VOLUNTEER_URL,
                 data=form_data,
-                headers=self._headers_for(task.batch_type),
-                timeout=aiohttp.ClientTimeout(total=cfg.REQUEST_TIMEOUT),
+                headers=req_headers,
+                timeout=aiohttp.ClientTimeout(total=min(cfg.REQUEST_TIMEOUT, 2.5)),
+                allow_redirects=False,
             ) as resp:
                 raw_text = await resp.text()
                 http_status = resp.status
         except asyncio.TimeoutError:
             task.elapsed_ms = (time.perf_counter() - t0) * 1000
-            return "retry", "请求超时"
+            self.consec_5xx += 1
+            self.overload_count += 1
+            return "overload", "请求超时"
         except Exception as e:
             task.elapsed_ms = (time.perf_counter() - t0) * 1000
-            return "retry", f"网络异常: {e}"
+            self.consec_5xx += 1
+            self.overload_count += 1
+            return "overload", f"网络异常: {e}"
 
-        if "<html" in raw_text.lower() or "<!doctype html" in raw_text.lower():
-            if http_status in (301, 302, 401, 403) or "统一身份认证" in raw_text or "cas" in raw_text.lower():
+        # 铁律 1：先于 HTML 登录关键字扫描拦截 301/302/401/403、429 与 >=500，绝不将 500/502 误判掉线
+        if http_status in (301, 302, 401, 403):
+            return "auth_fail", f"HTTP {http_status} 登录重定向"
+        if http_status == 429:
+            self.consec_5xx += 1
+            return "rate_limit", "HTTP 429 云防护限流"
+        if http_status >= 500:
+            self.consec_5xx += 1
+            self.overload_count += 1
+            return "overload", f"HTTP {http_status} 源站过载"
+
+        low = raw_text.lower()
+        if "<html" in low or "<!doctype html" in low:
+            if "统一身份认证" in raw_text or "cas" in low or "login" in low:
                 return "auth_fail", f"HTTP {http_status} 登录重定向"
-            return "retry", f"HTTP {http_status} 服务端返回 HTML(可能拥挤)"
+            self.consec_5xx += 1
+            self.overload_count += 1
+            return "overload", f"HTTP {http_status} 网关/源站拥挤 HTML"
 
         try:
             rj = json.loads(raw_text)
             code = str(rj.get("code", ""))
             msg = str(rj.get("msg") or "")
         except Exception:
-            return "retry", f"非 JSON 响应: {raw_text[:80]}"
+            self.consec_5xx += 1
+            self.overload_count += 1
+            return "overload", f"非 JSON 响应: {raw_text[:80]}"
+
+        self.consec_5xx = 0
 
         logger.info("[%s] volunteer.do HTTP=%s code=%s msg=%s", task.name, http_status, code, msg)
 
@@ -675,15 +705,19 @@ class JnuSnatcher:
                     elif outcome == "fail":
                         probe_group.mark_fail_and_advance(probe_task, detail)
                         console.print(f"[bold red]  [x] [{probe_task.name}] 失败切备选: {detail}[/]")
+                    elif outcome == "rate_limit":
+                        console.print(f"  [bold red][429] [{probe_task.name}] {detail}，暂停 1s[/]")
+                        await asyncio.sleep(1.0)
                     else:
-                        # retry（超时/502）不提前破闸，保持探路
+                        # overload/retry（超时/500/502）不提前破闸，抖动短间隔重试
                         console.print(f"  [yellow][~] [{probe_task.name}] 探路重试: {detail}[/]")
-                        await asyncio.sleep(cfg.PRE_PROBE_INTERVAL)
+                        await asyncio.sleep(random.uniform(0.10, 0.20) if outcome == "overload" else cfg.PRE_PROBE_INTERVAL)
                     continue
 
-                # 开闸后阶段：按优先级顺序遍历所有未完成组
-                round_num += 1
+                # 开闸后阶段：按优先级顺序遍历所有未完成组（5xx/超时不消耗有效轮数）
                 any_progress = False
+                any_business_reply = False
+                hit_rate_limit = False
                 for g in active_groups:
                     while True:
                         task = g.current_task()
@@ -695,11 +729,13 @@ class JnuSnatcher:
                         outcome, detail = await self.submit_one_attempt(session, task)
 
                         if outcome == "success":
+                            any_business_reply = True
                             g.mark_success(task, detail)
                             any_progress = True
                             console.print(f"[bold green]★★★★ [{task.name}] 抢课成功！{detail} ★★★★[/]")
                             break
                         elif outcome == "fail":
+                            any_business_reply = True
                             g.mark_fail_and_advance(task, detail)
                             any_progress = True
                             nxt = g.current_task()
@@ -712,6 +748,7 @@ class JnuSnatcher:
                             self.auth_dead = True
                             break
                         elif outcome == "not_open":
+                            any_business_reply = True
                             bc = task.batch_code
                             self.set_gate_opened(bc, False)
                             not_open_counts[bc] = not_open_counts.get(bc, 0) + 1
@@ -724,8 +761,19 @@ class JnuSnatcher:
                                 console.print(f"  [yellow][!] 批次 {bc[:8]} 尚未开放，已标记延后[/]")
                                 defer_batch(bc, f"批次未开放(已延后): {detail}")
                             break
+                        elif outcome == "rate_limit":
+                            hit_rate_limit = True
+                            task.detail = detail
+                            console.print(f"  [bold red][429] [{task.name}] {detail}，停 1s[/]")
+                            break
+                        elif outcome == "overload":
+                            task.detail = detail
+                            if task.attempts <= 2 or task.attempts % 10 == 0:
+                                console.print(f"  [yellow][5xx] [{task.name}] (第{task.attempts}次/累计5xx:{self.overload_count}) {detail}[/]")
+                            break
                         else:
-                            # retry（如繁忙、捡漏满员、超时）-> 先去跑下一组，下一轮再重试本组
+                            # retry（如繁忙、捡漏满员）-> 记为有效业务轮次，下一轮重试
+                            any_business_reply = True
                             task.detail = detail
                             if task.attempts <= 2 or task.attempts % 10 == 0:
                                 console.print(f"  [yellow][~] [{task.name}] (第{task.attempts}次) {detail}[/]")
@@ -734,11 +782,15 @@ class JnuSnatcher:
                     if self.auth_dead:
                         break
 
+                if any_business_reply:
+                    round_num += 1
                 if self.auth_dead:
                     break
 
-                if not any_progress:
-                    sleep_sec = cfg.LEAK_ROUND_INTERVAL if self.mode == "leak" else 0.15
+                if hit_rate_limit:
+                    await asyncio.sleep(1.0)
+                elif not any_progress:
+                    sleep_sec = cfg.LEAK_ROUND_INTERVAL if self.mode == "leak" else random.uniform(0.10, 0.20)
                     await asyncio.sleep(sleep_sec)
 
 
