@@ -6,6 +6,18 @@ async function test(){
   const browser=await chromium.launch({channel:'msedge',headless:true})
   try{
     const page=await browser.newPage({viewport:{width:1440,height:900}})
+    await page.addInitScript(()=>{
+      const send=WebSocket.prototype.send
+      WebSocket.prototype.send=function(raw){
+        const message=JSON.parse(raw)
+        if(message.type==='snatch'){
+          window.capturedSnatch=message
+          this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'done',live:true,ms:0,success_count:0,failed_count:0})}))
+          return
+        }
+        return send.call(this,raw)
+      }
+    })
     page.setDefaultTimeout(4500)
     const errors=[]
     page.on('pageerror',e=>errors.push(e.message))
@@ -54,11 +66,15 @@ async function test(){
     await page.goto(base)
     console.log((await page.locator('body').innerText()).slice(0,200),errors)
     await page.waitForSelector('.lesson')
+    const startChoice=page.locator('.groupTiming select').first()
+    const startKey=(await startChoice.getAttribute('data-bind')).slice(6)
+    await startChoice.selectOption('later')
+    await page.waitForFunction(key=>document.querySelector(`.groupTiming select[data-bind="start:${CSS.escape(key)}"]`)?.value==='later',startKey)
     // 验证顶栏独立「校准教务时间」按钮可用
     await click('syncTime')
     await page.waitForFunction(()=>document.querySelector('#clock')?.textContent.includes('+0.01s'))
     await snap('planner')
-    await page.locator('article').nth(1).hover()
+    await page.locator('article:not(.inPlan):visible').first().hover()
     await page.waitForSelector('.ghost')
     await click('smart')
     await page.waitForSelector('.result')
@@ -85,6 +101,18 @@ async function test(){
     await snap('radar')
     await click('watch')
     await click('nav',3)
+    assert.equal(await page.locator('.timingGrid input').count(),3)
+    assert.equal(await page.locator('[data-bind=laterStartMode] option').count(),3)
+    await page.locator('[data-bind=laterStartMode]').selectOption('together')
+    assert.equal(await page.locator('.timingGrid input').count(),2)
+    await page.locator('[data-bind=laterStartMode]').selectOption('after_priority')
+    assert.equal(await page.locator('.timingGrid input').count(),2)
+    await page.locator('[data-bind=laterStartMode]').selectOption('priority_or_delay')
+    assert.equal(await page.locator('.timingGrid input').count(),3)
+    assert.equal(await page.locator('[data-bind=windowSize],[data-bind=hedgeCount],[data-bind=strictVerify]').count(),0)
+    await page.locator('[data-bind=requestIntervalMs]').fill('80')
+    await page.locator('[data-bind=requestIntervalMs]').press('Tab')
+    await page.waitForFunction(()=>document.querySelector('[data-bind=requestIntervalMs]')?.value==='80')
     await snap('settings')
     await click('periods')
     await click('savePeriods')
@@ -100,6 +128,7 @@ async function test(){
     await click('set','theme:1')
     await click('set','density:1')
     await page.setViewportSize({width:1280,height:720})
+    await snap('settings-compact')
     await click('nav',0)
     await snap('dark')
     await click('plans')
@@ -108,6 +137,10 @@ async function test(){
     await page.reload()
     await page.waitForSelector('.lesson')
     assert.equal(await page.locator('select[data-bind=active]').inputValue(),'1')
+    assert.ok(state.plans[1].later.includes(startKey))
+    assert.equal(state.requestIntervalMs,80)
+    assert.ok(!Object.hasOwn(state,'windowSize'))
+    assert.ok(!Object.hasOwn(state,'hedgeCount'))
     await click('cell','0-1')
     assert.ok(await page.locator('[data-act=clearCell]').isVisible())
     await click('clearCell')
@@ -118,6 +151,19 @@ async function test(){
     await click('close')
     assert.equal(state.stars.length,1)
     assert.equal(Object.values(state.notes)[0],'本地备注示例')
+    Object.assign(mockAuth,{connected:true,source:'cdp',student_name:'test',student_code:'test',token_preview:'***'})
+    await click('command')
+    await click('refreshCdp')
+    await click('liveArm')
+    await click('confirmLive')
+    const sent=await page.evaluate(()=>window.capturedSnatch)
+    assert.equal(sent.options.request_interval_ms,80)
+    assert.equal(sent.options.timeout_sec,2)
+    assert.equal(sent.options.later_start_mode,'priority_or_delay')
+    assert.ok(sent.options.later_groups.length>0)
+    assert.ok(sent.groups.flat().every(cid=>Object.hasOwn(sent.options.begin_times,cid)))
+    assert.ok(!Object.hasOwn(sent.options,'window_size'))
+    assert.ok(!Object.hasOwn(sent.options,'hedge_count'))
     assert.deepEqual(errors,[])
   }finally{await browser.close()}
 }
