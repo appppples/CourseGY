@@ -35,6 +35,8 @@ test('submission options contain pacing and group timing without legacy schedule
 test('settings show three submission inputs and the queue preserves independent start choices',()=>{
   const s={...snatchDefaults,plans:[],fixed:[],wishes:{},banned:[],monday:'',seed:0,theme:0,density:0}
   const html=settings({s,data:{browsers:[],updated:'test',campus:''},all:[],auth:{}})
+  assert.match(html,/data-bind="useSavedLoginCredentials"/)
+  assert.ok(!html.includes('id="loginPassword"'))
   const timing=html.match(/<div class="timingGrid">([\s\S]*?)<\/div>/)[1]
   assert.equal((timing.match(/<input/g)||[]).length,3)
   assert.ok(!/hedge|windowSize|maxInflight|strictVerify|两波流/.test(html))
@@ -49,4 +51,11 @@ test('settings show three submission inputs and the queue preserves independent 
     assert.match(view,/data-bind="laterStartMode"/)
     assert.match(view,new RegExp(`<option value="${mode}" selected>`))
   }
+  const saved=settings({
+    s:{...s,useSavedLoginCredentials:true},
+    data:{browsers:[],updated:'test',campus:''},
+    all:[],auth:{},loginCredential:{configured:true,username:'student'}
+  })
+  assert.ok(saved.includes('id="loginPassword"'))
+  assert.ok(saved.includes('student'))
 })

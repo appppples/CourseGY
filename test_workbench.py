@@ -44,6 +44,29 @@ class _FakeReqResp:
 
 
 class BackendUnitTests(unittest.TestCase):
+    def test_saved_login_credentials_are_gated_by_state_switch(self):
+        with tempfile.TemporaryDirectory(dir=wb.ROOT) as td:
+            state_path = Path(td) / "state.json"
+            state_path.write_text(json.dumps({"version": 2}), encoding="utf-8")
+            with patch.object(wb.credential_store, "read_login_credentials") as read:
+                self.assertIsNone(wb.read_enabled_login_credentials(state_path))
+                read.assert_not_called()
+
+            state_path.write_text(
+                json.dumps({"version": 2, "useSavedLoginCredentials": True}),
+                encoding="utf-8",
+            )
+            with patch.object(
+                wb.credential_store,
+                "read_login_credentials",
+                return_value=("student", "secret"),
+            ) as read:
+                self.assertEqual(
+                    wb.read_enabled_login_credentials(state_path),
+                    ("student", "secret"),
+                )
+                read.assert_called_once_with()
+
     def test_classify_message_priority_and_exact_already(self):
         # P0 #1: 冲突 / 学分超限 / 人数已满 绝不能被裸匹配 "已选" 误判为 already
         self.assertEqual(snatcher.classify_message("-1", "与已选课程时间冲突", "sprint")[0], "hard_fail")
@@ -342,6 +365,32 @@ class WorkbenchTests(AioHTTPTestCase):
         with patch.object(wb.AuthManager, "run_diagnostics", return_value={"checked_at": "12:00:00", "all_ok": True, "checks": []}):
             res = await (await self.client.post("/api/diagnostics", json={}, headers=headers)).json()
             self.assertTrue(res["all_ok"])
+
+    async def test_saved_login_credentials_routes(self):
+        headers = self._headers()
+        with patch.object(
+            wb.credential_store,
+            "credential_status",
+            return_value={"configured": True, "username": "student"},
+        ):
+            status = await (await self.client.get("/api/auth/credentials")).json()
+            self.assertEqual(status, {"configured": True, "username": "student"})
+
+        with patch.object(wb.credential_store, "save_login_credentials") as save:
+            response = await self.client.post(
+                "/api/auth/credentials",
+                json={"username": "student", "password": "secret"},
+                headers=headers,
+            )
+            self.assertEqual(response.status, 200)
+            save.assert_called_once_with("student", "secret")
+
+        with patch.object(wb.credential_store, "delete_login_credentials") as delete:
+            response = await self.client.post(
+                "/api/auth/credentials/delete", json={}, headers=headers
+            )
+            self.assertEqual(response.status, 200)
+            delete.assert_called_once_with()
 
     async def test_cloud_scan_reuses_memory_auth_without_launching_browser(self):
         headers = self._headers()

@@ -379,7 +379,7 @@ export function radar({s,by,watch,auth,run}) {
     </div></div>`
 }
 
-export function settings({s,data,offset,all,auth}) {
+export function settings({s,data,offset,all,auth,loginCredential}) {
   const a=auth||{}
   const labels=['浏览器与 CDP 自动认证','抢课设置','会话与已选课程','课表与外观']
   const icons=['panel-top','zap','shield-check','palette']
@@ -391,6 +391,13 @@ export function settings({s,data,offset,all,auth}) {
   return `<div class="page settings pageEnter">
     <div class="tiles scroll">
     <section class="panel stack">${head(0)}
+      ${check('useSavedLoginCredentials','使用工作台保存的账号密码',s.useSavedLoginCredentials===true)}
+      <small>${s.useSavedLoginCredentials
+        ? '已开启时，启动登录接力会在账号密码为空时填入 Windows 凭据管理器中的内容。'
+        : '关闭时保留浏览器自动填充和现有 #un/#pd 登录识别。'}</small>
+      ${s.useSavedLoginCredentials?`<label>教务账号<input id="loginUsername" type="text" autocomplete="username" value="${e(loginCredential?.username||'')}" placeholder="输入学号或统一认证账号"></label>
+      <label>教务密码<input id="loginPassword" type="password" autocomplete="new-password" value="" placeholder="输入密码以保存或更新"></label>
+      <div class="flow">${btn('saveLoginCredentials','保存账号密码','','primary')}${loginCredential?.configured?btn('clearLoginCredentials','删除已保存账号','','tone4'):''}</div>`:''}
       <label>认证状态 ${chip(authSummary,a.connected?0:a.cdp_open?1:4)}</label>
       <label>CDP 调试端口<input type="number" data-bind="cdpPort" min="1024" max="65535" value="${+(s.cdpPort||9222)}"></label>
       <label title="用于以独立桌面窗口启动本工作台的 Chromium 浏览器">工作台桌面窗口浏览器 ${select('browser',data.browsers.map(x=>[x,x]),s.browser)}</label>

@@ -610,6 +610,7 @@ def reload_cdp_jnu_tab(port: int = DEFAULT_CDP_PORT) -> bool:
 async def watch_and_fast_assist_cdp(
     port: int = DEFAULT_CDP_PORT,
     preferred_keyword: str = "专业课选课轮次",
+    login_credentials: Optional[Tuple[str, str]] = None,
     timeout_sec: float = 180.0,
     on_event=None,
 ) -> Dict[str, Any]:
@@ -654,8 +655,16 @@ async def watch_and_fast_assist_cdp(
             return false;
         };
 
+        const captchaPassed = () => {
+            const token = document.querySelector('input[name="NECaptchaValidate"], input#NECaptchaValidate');
+            if (token && token.value.trim()) return true;
+            return !!document.querySelector('.yidun--success, .yidun_success, [data-validate="success"]');
+        };
+
         if (isCasUrl(href)) {
             const capHidden = !hasVisibleCaptcha();
+            const capPassed = captchaPassed();
+            const captchaReady = capHidden || capPassed;
             const un = document.querySelector('#un');
             const pd = document.querySelector('#pd');
             const formReady = !!(un && pd && visible(un) && visible(pd));
@@ -663,7 +672,7 @@ async def watch_and_fast_assist_cdp(
                 !!(un && (un.value.trim().length > 0 || (un.matches && un.matches(':-webkit-autofill'))));
             const loginBtn = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
             const hasLoginBtn = !!(loginBtn && visible(loginBtn));
-            const readyToClick = capHidden && formReady && autofilled && hasLoginBtn;
+            const readyToClick = captchaReady && formReady && autofilled && hasLoginBtn;
 
             // 统一页内单点锁，防止 MutationObserver 与 Python 主循环双重触发 click()
             if (!window.__jnuFastClickHook3) {
@@ -672,7 +681,7 @@ async def watch_and_fast_assist_cdp(
                 const tryClick = () => {
                     if (!isCasUrl(location.href || '')) return;
                     if (Date.now() - (window.__jnuLoginClickedAt || 0) < 2500) return;
-                    if (hasVisibleCaptcha()) return;
+                    if (hasVisibleCaptcha() && !captchaPassed()) return;
                     const u = document.querySelector('#un');
                     const p = document.querySelector('#pd');
                     const b = document.querySelector('#index_login_btn input.login_box_landing_btn, #index_login_btn, button[type=submit]');
@@ -699,7 +708,7 @@ async def watch_and_fast_assist_cdp(
             if (hookClicked) window.__jnuLoginJustClicked = false;
             const recentlyClicked = (Date.now() - (window.__jnuLoginClickedAt || 0)) < 2500;
             return JSON.stringify({
-                page: 'cas', href, capHidden, formReady, autofilled, hasLoginBtn,
+                page: 'cas', href, capHidden, capPassed, formReady, autofilled, hasLoginBtn,
                 readyToClick, hookClicked, recentlyClicked
             });
         }
@@ -743,8 +752,46 @@ async def watch_and_fast_assist_cdp(
         return JSON.stringify({page: 'other', href});
     })()"""
 
+    fill_credentials_js = ""
+    if login_credentials:
+        saved_username = json.dumps(login_credentials[0], ensure_ascii=False)
+        saved_password = json.dumps(login_credentials[1], ensure_ascii=False)
+        fill_credentials_js = f"""(() => {{
+            const visible = el => {{
+                if (!el) return false;
+                const st = getComputedStyle(el);
+                if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }};
+            const username = {saved_username};
+            const password = {saved_password};
+            const user = document.querySelector('#un') ||
+                [...document.querySelectorAll('input[type="text"], input[type="email"], input[type="tel"]')]
+                    .find(el => visible(el) && !el.disabled && el.type !== 'hidden');
+            const pass = document.querySelector('#pd') ||
+                [...document.querySelectorAll('input[type="password"]')]
+                    .find(el => visible(el) && !el.disabled);
+            const setValue = (el, value) => {{
+                if (!el || !value || el.value || (el.matches && el.matches(':-webkit-autofill'))) return;
+                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(el, value);
+                else el.value = value;
+                el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                el.dispatchEvent(new Event('change', {{bubbles: true}}));
+            }};
+            setValue(user, username);
+            setValue(pass, password);
+            return true;
+        }})()"""
+
     click_login_js = """(() => {
         if (Date.now() - (window.__jnuLoginClickedAt || 0) < 2500) return false;
+        const token = document.querySelector('input[name="NECaptchaValidate"], input#NECaptchaValidate');
+        const captchaPassed = !!((token && token.value.trim()) ||
+            document.querySelector('.yidun--success, .yidun_success, [data-validate="success"]'));
+        if (document.querySelector('#captcha, .yidun_panel, .yidun_popup, .yidun_modal, .yidun_bgimg, [class*="yidun_pop"]') &&
+            !captchaPassed) return false;
         const visible = el => {
             if (!el) return false;
             const st = getComputedStyle(el);
@@ -876,6 +923,8 @@ async def watch_and_fast_assist_cdp(
             page_kind = st.get("page")
 
             if page_kind == "cas":
+                if fill_credentials_js:
+                    await eval_on_ws(ws, fill_credentials_js)
                 home_token_since = 0.0
                 course_token_since = 0.0
                 if st.get("hookClicked"):

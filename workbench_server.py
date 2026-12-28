@@ -21,6 +21,7 @@ import aiohttp
 import requests
 from aiohttp import WSMsgType, web
 
+import credential_store
 import jnu_auth
 import scanner
 from live_engine import run_live_snatch
@@ -155,6 +156,18 @@ def valid_state(state: Any) -> bool:
             if not isinstance(group, list) or not 1 <= len(group) <= 3 or not all(isinstance(i, str) for i in group):
                 return False
     return True
+
+
+def read_enabled_login_credentials(state_path: Path):
+    try:
+        if not state_path.exists():
+            return None
+        state = json.loads(state_path.read_text("utf-8"))
+        if state.get("useSavedLoginCredentials") is not True:
+            return None
+        return credential_store.read_login_credentials()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
 
 
 class AuthManager:
@@ -597,7 +610,11 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
             with contextlib.suppress(ConnectionError, RuntimeError):
                 await sock.send_json(payload)
 
-    def start_fast_assist_bg(port: int, preferred: str = "专业课选课轮次"):
+    def start_fast_assist_bg(
+        port: int,
+        preferred: str = "专业课选课轮次",
+        login_credentials: Optional[tuple[str, str]] = None,
+    ):
         old = assist_task_holder.get("task")
         if old and not old.done():
             old.cancel()
@@ -610,6 +627,7 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                 res = await jnu_auth.watch_and_fast_assist_cdp(
                     port=port,
                     preferred_keyword=preferred,
+                    login_credentials=login_credentials,
                     timeout_sec=180.0,
                     on_event=on_evt,
                 )
@@ -718,7 +736,8 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         ok = await asyncio.to_thread(jnu_auth.launch_debug_browser, port)
         st = await asyncio.to_thread(auth_mgr.status_dict, True)
         if ok and not st.get("connected"):
-            start_fast_assist_bg(port, str(body.get("preferred_batch") or "专业课选课轮次"))
+            credentials = await asyncio.to_thread(read_enabled_login_credentials, state_path)
+            start_fast_assist_bg(port, str(body.get("preferred_batch") or "专业课选课轮次"), credentials)
         return web.json_response({
             "ok": ok,
             "message": f"调试浏览器已就绪 (:{port})！请手动划完滑块，划完后 60ms 内自动秒点登录并进专业课轮次" if ok else "未能启动调试浏览器，请检查浏览器路径",
@@ -753,13 +772,39 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                 "auth": await asyncio.to_thread(auth_mgr.status_dict, True),
             })
         await asyncio.to_thread(jnu_auth.bring_debug_browser_to_front, port)
-        start_fast_assist_bg(port, preferred)
+        credentials = await asyncio.to_thread(read_enabled_login_credentials, state_path)
+        start_fast_assist_bg(port, preferred, credentials)
         return web.json_response({
             "ok": True,
             "stage": "watching",
             "message": "已将调试浏览器置顶并开启极速接力监听：划完滑块瞬间将自动点登录 → 选专业课轮次 → 确认 → 抓 Token！",
             "auth": await asyncio.to_thread(auth_mgr.status_dict, True),
         })
+
+    async def credentials_status(_):
+        try:
+            return web.json_response(credential_store.credential_status())
+        except (OSError, RuntimeError) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc))
+
+    async def save_credentials(request: web.Request):
+        try:
+            body = await request.json()
+            username = str(body.get("username") or "").strip()
+            password = str(body.get("password") or "")
+            await asyncio.to_thread(credential_store.save_login_credentials, username, password)
+            return web.json_response({"configured": True, "username": username})
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        except (OSError, RuntimeError) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc))
+
+    async def clear_credentials(_request):
+        try:
+            await asyncio.to_thread(credential_store.delete_login_credentials)
+            return web.json_response({"configured": False, "username": ""})
+        except (OSError, RuntimeError) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc))
 
     async def auth_bring_front(request: web.Request):
         body = await request.json() if request.can_read_body else {}
@@ -1024,6 +1069,9 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     app.router.add_post("/api/auth/refresh", auth_refresh)
     app.router.add_post("/api/auth/import-curl", auth_import_curl)
     app.router.add_post("/api/auth/assist-login", auth_assist_login)
+    app.router.add_get("/api/auth/credentials", credentials_status)
+    app.router.add_post("/api/auth/credentials", save_credentials)
+    app.router.add_post("/api/auth/credentials/delete", clear_credentials)
     app.router.add_post("/api/auth/bring-front", auth_bring_front)
     app.router.add_post("/api/auth/close-browser", auth_close_browser)
 

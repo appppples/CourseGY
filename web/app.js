@@ -11,6 +11,7 @@ const watch={on:false,count:0,updated:''}
 const newRun=()=>({active:false,live:false,armed:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
 let auth={connected:false,source:'none',cdp_open:false,clock_synced:false,server_offset_ms:0,rtt_ms:null}
+let loginCredential={configured:false,username:''}
 let diag=null
 let previewId=null, previewTimer=null
 let autoSnatchQueue=[]
@@ -53,7 +54,7 @@ const activeQueueGroups=()=>{
 }
 const online=()=>ws?.readyState===1
 const context=()=>({s,data,all,by,page,ui,list:list(),plan:plan(),run,online:online(),offset,batch:batch(),
-  batches:mergedBatches(),targetBatch:targetBatchFor(run.groups||activeQueueGroups()),watch,auth,diag})
+  batches:mergedBatches(),targetBatch:targetBatchFor(run.groups||activeQueueGroups()),watch,auth,diag,loginCredential})
 const toggle=(a,k)=>a.includes(k)?a.filter(x=>x!==k):[...a,k]
 const icons=()=>window.lucide?.createIcons()
 const effectiveOffsetMs=()=>auth?.clock_synced?(offset+(auth.server_offset_ms||0)):offset
@@ -409,7 +410,8 @@ function initial() {
   return {version:2,plans:[{name:'参考方案',groups:[...groups.values()].map(a=>a.slice(0,3)),later:[]}],active:0,
     seed:0,theme:0,density:0,batch:(data.batches?.find(b=>b.type_code==='02')||data.batches?.[0])?.code||'',
     stars:[],banned:[],notes:{},fixed:[],wishes:{},extra:{},history:[],radar:[],interval:4,
-    delay:350,notify:false,sound:true,autoSnatch:false,sessionGuard:true,afterLoginBrowser:'minimize',cdpPort:9222,
+    delay:350,notify:false,sound:true,autoSnatch:false,sessionGuard:true,afterLoginBrowser:'minimize',
+    useSavedLoginCredentials:false,cdpPort:9222,
     ...snatchDefaults,
     browser:data.browsers?.[0]||'',monday:''}
 }
@@ -879,6 +881,19 @@ document.addEventListener('click',async ev=>{
         notify(res.message||'已开启极速接力监听')
         return
       }
+      case 'saveLoginCredentials':{
+        const username=$('#loginUsername')?.value.trim()||''
+        const password=$('#loginPassword')?.value||''
+        loginCredential=await postApi('auth/credentials',{username,password})
+        render()
+        return notify('账号密码已保存到 Windows 凭据管理器')
+      }
+      case 'clearLoginCredentials':{
+        loginCredential=await postApi('auth/credentials/delete',{})
+        s.useSavedLoginCredentials=false
+        commit()
+        return notify('已删除保存的账号密码，并关闭自动填充')
+      }
       case 'bringFront':{
         const res=await postApi('auth/bring-front',{cdp_port:+(s.cdpPort||9222)})
         dialog.close()
@@ -1168,7 +1183,11 @@ dialog.addEventListener('close',()=>{document.body.append($('#toast'));if(!page)
 const dark=matchMedia('(prefers-color-scheme: dark)')
 dark.onchange=()=>render()
 async function init() {
-  const [catalog,stored]=await Promise.all([api('catalog'),api('state'),sync()])
+  const [catalog,stored,_clock,savedLogin]=await Promise.all([
+    api('catalog'),api('state'),sync(),
+    api('auth/credentials').catch(()=>({configured:false,username:''}))
+  ])
+  loginCredential=savedLogin
   data=catalog
   watch.updated=data.updated
   s={...initial(),...stored,version:stored?(stored.version||1):2}
