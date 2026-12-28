@@ -21,11 +21,16 @@ export function migrateSnatchSettings(state,by) {
         : []
     }
     state.version=2
+    state.timeoutDefaultMigrated=true
   }
   for(const key of ['windowSize','hedgeCount','maxInflight','maxRounds','retryMs',
     'pollTimeoutSec','strictVerify','preProbeMs','pollMs','keepAliveSec','defer']) delete state[key]
   state.preFireSec ??= snatchDefaults.preFireSec
   state.staggerMs ??= snatchDefaults.staggerMs
+  if(!state.timeoutDefaultMigrated) {
+    if(state.timeoutSec===2) state.timeoutSec=snatchDefaults.timeoutSec
+    state.timeoutDefaultMigrated=true
+  }
   for(const plan of state.plans) plan.later??=[]
   return state
 }

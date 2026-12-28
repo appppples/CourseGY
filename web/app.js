@@ -421,7 +421,7 @@ function initial() {
     seed:0,theme:0,density:0,batch:(data.batches?.find(b=>b.type_code==='02')||data.batches?.[0])?.code||'',
     stars:[],banned:[],notes:{},fixed:[],wishes:{},extra:{},history:[],radar:[],interval:4,
     delay:350,notify:false,sound:true,autoSnatch:false,sessionGuard:true,afterLoginBrowser:'minimize',
-    useSavedLoginCredentials:false,cdpPort:9222,
+    useSavedLoginCredentials:false,cdpPort:9222,timeoutDefaultMigrated:true,
     ...snatchDefaults,
     browser:data.browsers?.[0]||'',monday:''}
 }
@@ -1304,13 +1304,14 @@ async function init() {
   loginCredential=savedLogin
   data=catalog
   watch.updated=data.updated
-  s={...initial(),...stored,version:stored?(stored.version||1):2}
+  s={...initial(),...stored,version:stored?(stored.version||1):2,timeoutDefaultMigrated:stored?Boolean(stored.timeoutDefaultMigrated):true}
   if(!Array.isArray(s.plans)||!s.plans.length) s.plans=initial().plans
   if(typeof s.active!=='number'||s.active<0||s.active>=s.plans.length) s.active=0
   if(s.periods)setPeriods(s.periods)
   indexCourses()
-  const migrating=s.version<2
+  const beforeMigrate=JSON.stringify(s)
   migrateSnatchSettings(s,by)
+  const migrating=JSON.stringify(s)!==beforeMigrate
   const batchFixed=syncValidBatch()
   if(batchFixed||migrating) save()
   render(true)

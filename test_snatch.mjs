@@ -28,6 +28,14 @@ test('old settings are removed and old general-course delay is migrated per plan
   migrateSnatchSettings(v2Legacy,by)
   assert.equal(v2Legacy.preFireSec,snatchDefaults.preFireSec)
   assert.equal(v2Legacy.staggerMs,snatchDefaults.staggerMs)
+  assert.equal(v2Legacy.timeoutSec,3)
+  const v2OldDefault={version:2,plans:[{groups:[['1']],later:[]}],requestIntervalMs:100,timeoutSec:2,laterStartMode:'priority_or_delay',laterDelaySec:3}
+  migrateSnatchSettings(v2OldDefault,by)
+  assert.equal(v2OldDefault.timeoutSec,5)
+  assert.equal(v2OldDefault.timeoutDefaultMigrated,true)
+  v2OldDefault.timeoutSec=2
+  migrateSnatchSettings(v2OldDefault,by)
+  assert.equal(v2OldDefault.timeoutSec,2)
 })
 
 test('submission options contain pacing and group timing without legacy scheduler controls',()=>{

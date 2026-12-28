@@ -6,6 +6,7 @@ workbench_state.json
 snatch.log
 *.log
 *.tmp
+.backup_before_sync/
 
 # 独立浏览器配置目录（含 Cookie / Session）
 .browser_profile/
