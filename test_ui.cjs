@@ -167,7 +167,7 @@ async function test(){
     await click('confirmLive')
     const sent=await page.evaluate(()=>window.capturedSnatch)
     assert.equal(sent.options.request_interval_ms,80)
-    assert.equal(sent.options.timeout_sec,2)
+    assert.equal(sent.options.timeout_sec,5)
     assert.equal(sent.options.pre_fire_sec,2)
     assert.equal(sent.options.stagger_ms,5)
     assert.equal(sent.options.later_start_mode,'priority_or_delay')

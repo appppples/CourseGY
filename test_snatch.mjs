@@ -35,7 +35,7 @@ test('submission options contain pacing and group timing without legacy schedule
   const options=snatchOptions(state,plan,[{key:'A',ids:['1','2']},{key:'B',ids:['3']}],
     {'1':'2026-12-29 10:00:00','3':'2026-12-29 10:05:00'},{mode:'live_arm'})
   assert.deepEqual(options,{
-    mode:'live_arm',leak_mode:false,request_interval_ms:100,timeout_sec:2,pre_fire_sec:2,stagger_ms:5,
+    mode:'live_arm',leak_mode:false,request_interval_ms:100,timeout_sec:5,pre_fire_sec:2,stagger_ms:5,
     later_start_mode:'priority_or_delay',later_delay_sec:3,
     later_groups:['3'],begin_times:{'1':'2026-12-29 10:00:00','3':'2026-12-29 10:05:00'},
   })

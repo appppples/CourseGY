@@ -33,7 +33,7 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
         return value
 
     interval = number("request_interval_ms", 100) / 1000
-    timeout = number("timeout_sec", 2)
+    timeout = number("timeout_sec", 5)
     pre_fire = number("pre_fire_sec", 2)
     stagger = number("stagger_ms", 5) / 1000
     later_delay = number("later_delay_sec", 3)
@@ -206,8 +206,10 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
         try:
             # The deadline includes connection acquisition and response-body reading.
             text, status = await asyncio.wait_for(request(), timeout)
-        except (asyncio.TimeoutError, aiohttp.ClientError, OSError) as exc:
-            return "overload", f"网络异常或超时：{exc}", round((time.monotonic() - t0) * 1000), a
+        except asyncio.TimeoutError:
+            return "overload", f"请求超时（{timeout:g}s）", round((time.monotonic() - t0) * 1000), a
+        except (aiohttp.ClientError, OSError) as exc:
+            return "overload", f"网络异常：{exc or type(exc).__name__}", round((time.monotonic() - t0) * 1000), a
         ms = round((time.monotonic() - t0) * 1000)
         if status in (301, 302, 303, 307, 308, 401, 403):
             return "auth_fail", f"HTTP {status}", ms, a
@@ -284,8 +286,9 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
             a = auth_mgr.auth
             query_started = time.monotonic()
             next_allowed_query = query_started + verify_delay
+            verify_timeout = max(timeout, 6.0)
             try:
-                items = await asyncio.to_thread(jnu_auth.fetch_selected_courses, a, bc, bt, timeout)
+                items = await asyncio.to_thread(jnu_auth.fetch_selected_courses, a, bc, bt, verify_timeout)
             except Exception as exc:
                 detail = str(exc)
                 if any(x in detail for x in ("302", "401", "403", "登录")):

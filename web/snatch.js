@@ -1,4 +1,4 @@
-export const snatchDefaults={requestIntervalMs:100,timeoutSec:2,preFireSec:2,staggerMs:5,laterStartMode:'priority_or_delay',laterDelaySec:3}
+export const snatchDefaults={requestIntervalMs:100,timeoutSec:5,preFireSec:2,staggerMs:5,laterStartMode:'priority_or_delay',laterDelaySec:3}
 
 export const laterStartOptions=[
   ['together','优先课和随后课同时开始'],

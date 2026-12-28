@@ -369,7 +369,7 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
     <div class="cols grow"><section class="panel scroll"><h2>实时队列执行监控 ${chip(run.live?'独立提交 · 官方核验':'实操队列',run.live?0:2)}</h2>
     <table><thead><tr><th>#</th><th>课程 / 老师</th><th>教学班</th><th>类型</th><th>状态</th><th>尝试</th><th>耗时</th></tr></thead>
     <tbody id="cmdRows">${commandRows({s,by,plan,run})}</tbody></table></section>
-    <div class="stack"><section class="panel stack grow"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div id="cmdLog" class="log grow scroll">${commandLog({run})}</div></section>
+    <div class="stack"><section class="panel stack logPanel"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div id="cmdLog" class="log grow scroll">${commandLog({run})}</div></section>
     <section class="panel stack verify"><h2>官方课表终验 (courseResult.do)</h2><h3>已核验落袋 ${s.fixed.length} 门</h3>
     <div class="flow">${s.fixed.map(id=>chip(e(by[id]?.name||id))).join('')||'<small>尚未同步官方已选</small>'}</div>
     <div class="flow">${btn('syncSelected',icon('cloud-download')+'云端拉取官方已选','','primary')}${btn('miss','未中课程转捡漏','','outline')}</div></section></div>
