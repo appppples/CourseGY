@@ -31,7 +31,7 @@ CDP_PORT = 9222
 FALLBACK_STUDENT_CODE = ""
 
 # 5. 发包节奏与精度调优（一般不用改）
-PRE_FIRE_SEC = 0.40          # 相对【校准后的服务器时间】提前多少秒开始用最高优先级课程探路开闸
+PRE_FIRE_SEC = 2.0           # 相对【校准后的服务器时间】提前多少秒开始用最高优先级课程探路开闸
 PRE_PROBE_INTERVAL = 0.12    # 尚未开闸（收到不在选课时间/code=2）时的探路间隔（秒）
 STATUS_POLL_INTERVAL = 0.06  # 提交进队列后轮询 studentstatus.do 确认结果的间隔（秒）
 STATUS_POLL_TIMEOUT = 10.0   # 单次队列确认最长等待（秒）

@@ -16,6 +16,11 @@ class Response:
         self.owner, self.status, self.delay = owner, status, delay
         self.body = text if text is not None else json.dumps({"code": code, "msg": msg})
         self.on_read = on_read
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+        self.owner.closed_responses += 1
 
     async def __aenter__(self):
         self.owner.active += 1
@@ -42,6 +47,7 @@ class FakeSession:
         self.calls = []
         self.counts = Counter()
         self.active = self.peak = 0
+        self.closed_responses = 0
 
     async def __aenter__(self):
         return self
@@ -57,6 +63,9 @@ class FakeSession:
         self.counts[cid] += 1
         self.calls.append((cid, time.monotonic(), payload, kwargs))
         return self.test.respond(cid, self.counts[cid])
+
+    def get(self, url, **kwargs):
+        return Response(self, status=200, text="{}")
 
 
 class FakeSocket:
@@ -85,7 +94,7 @@ class LiveEngineTests(unittest.IsolatedAsyncioTestCase):
         )
         self.courses = {
             str(i): {"course_name": f"course{i}", "batch_code": "B1", "batch_type": "02", "campus": "2"}
-            for i in range(1, 6)
+            for i in range(1, 15)
         }
         self.socket = FakeSocket()
         self.session = FakeSession(self)
@@ -102,7 +111,13 @@ class LiveEngineTests(unittest.IsolatedAsyncioTestCase):
         self.tasks = []
 
     def start(self, groups, **options):
-        options = {"request_interval_ms": 20, "timeout_sec": 0.12, "later_delay_sec": 0, **options}
+        options = {
+            "request_interval_ms": 20,
+            "timeout_sec": 0.12,
+            "later_delay_sec": 0,
+            "verify_delay_sec": 0.08,
+            **options,
+        }
         task = asyncio.create_task(engine.run_live_snatch(self.socket, self.manager, groups, self.courses, {"3": "2"}, options))
         self.tasks.append(task)
         return task
@@ -142,7 +157,7 @@ class LiveEngineTests(unittest.IsolatedAsyncioTestCase):
 
         self.selected = selected
         self.respond = lambda cid, count: Response(self.session, code="1" if cid == "1" else "-1", msg="已入队" if cid == "1" else "繁忙")
-        self.start([["1"], ["2"]])
+        self.start([["1"], ["2"]], verify_delay_sec=0.16)
         await self.socket.until(lambda m: m.get("cid") == "1" and m.get("phase") == "实操成功", timeout=2)
         self.assertEqual(self.session.counts["1"], 1)
         self.assertGreater(self.session.counts["2"], 10)
@@ -309,7 +324,7 @@ class LiveEngineTests(unittest.IsolatedAsyncioTestCase):
         self.respond = lambda cid, count: Response(self.session, code="-1", msg="人数已满") if cid == "1" else Response(self.session)
         self.selected = lambda a, bc, *args: [{"teachingClassID": "2"}] if bc == "B2" and self.session.counts["2"] else []
         wall_start, mono_start = time.time(), time.monotonic()
-        task = self.start([["1", "2"]], mode="live_arm", begin_times={"2": begin})
+        task = self.start([["1", "2"]], mode="live_arm", begin_times={"2": begin}, pre_fire_sec=0)
         await self.socket.until(lambda m: m.get("cid") == "2" and m.get("phase") == "等待备选批次开抢")
         self.assertEqual(self.session.counts["2"], 0)
         await asyncio.wait_for(task, 4)
@@ -318,7 +333,178 @@ class LiveEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.socket.messages[-1]["success_count"], 1)
 
     async def test_invalid_timing_fails_before_any_request(self):
-        for options in ({"request_interval_ms": 0}, {"timeout_sec": float("nan")}, {"later_delay_sec": -1}, {"later_start_mode": "unknown"}):
+        for options in (
+            {"request_interval_ms": 0},
+            {"timeout_sec": float("nan")},
+            {"pre_fire_sec": -0.1},
+            {"stagger_ms": -1},
+            {"stagger_ms": 51},
+            {"verify_delay_sec": -1},
+            {"later_delay_sec": -1},
+            {"later_start_mode": "unknown"},
+        ):
             with self.assertRaises(ValueError):
                 await self.start([["1"]], **options)
         self.assertEqual(self.session.calls, [])
+
+    async def test_default_verify_delay_is_3s_and_silent_until_queued(self):
+        self.assertEqual(engine.DEFAULT_VERIFY_DELAY_SEC, 3.0)
+        queries = 0
+
+        def selected(*args):
+            nonlocal queries
+            queries += 1
+            return []
+
+        self.selected = selected
+        self.respond = lambda cid, count: Response(self.session, code="-1", msg="繁忙")
+        self.start([["1"], ["2"]])
+        await asyncio.sleep(0.25)
+        self.assertGreater(self.session.counts["1"], 5)
+        self.assertEqual(queries, 0)
+
+    async def test_scheme_b_coalesces_burst_and_sleeps_between_waves(self):
+        queries = 0
+
+        def selected(*args):
+            nonlocal queries
+            queries += 1
+            return [{"teachingClassID": cid} for cid in ("1", "2", "3") if self.session.counts[cid]]
+
+        self.selected = selected
+        task = self.start(
+            [["1"], ["2"], ["3"]],
+            later_groups=["3"],
+            later_start_mode="after_priority",
+            verify_delay_sec=0.12,
+        )
+        await asyncio.wait_for(task, 3)
+        self.assertEqual(queries, 2)
+        self.assertEqual(self.socket.messages[-1]["success_count"], 3)
+
+    async def test_query_error_does_not_resume_verifying_course(self):
+        queries = 0
+
+        def selected(*args):
+            nonlocal queries
+            queries += 1
+            if queries == 1:
+                raise RuntimeError("HTTP 502")
+            return [{"teachingClassID": "1"}]
+
+        self.selected = selected
+        task = self.start([["1"]], verify_delay_sec=0.08)
+        await asyncio.wait_for(task, 3)
+        self.assertEqual(queries, 2)
+        self.assertEqual(self.session.counts["1"], 1)
+
+    async def test_pre_fire_starts_early_while_later_delay_uses_official_start(self):
+        future = datetime.now(jnu_auth.CN_TZ) + timedelta(seconds=2)
+        begin = future.strftime("%Y-%m-%d %H:%M:%S")
+        official_ts = future.replace(microsecond=0).timestamp()
+        self.respond = lambda cid, count: Response(self.session, code="1" if cid == "2" else "2", msg="已入队" if cid == "2" else "不在选课时间")
+        self.selected = lambda *args: [{"teachingClassID": "2"}] if self.session.counts["2"] else []
+        wall_start, mono_start = time.time(), time.monotonic()
+        self.start(
+            [["1"], ["2"]],
+            mode="live_arm",
+            begin_times={"1": begin, "2": begin},
+            pre_fire_sec=1.6,
+            later_groups=["2"],
+            later_start_mode="priority_or_delay",
+            later_delay_sec=0.15,
+            verify_delay_sec=0.08,
+        )
+        await self.socket.until(lambda m: m.get("cid") == "2" and m.get("phase") == "实操成功", timeout=4)
+        first_p = next(call[1] for call in self.session.calls if call[0] == "1")
+        first_l = next(call[1] for call in self.session.calls if call[0] == "2")
+        official_mono = mono_start + (official_ts - wall_start)
+        self.assertLess(first_p, official_mono - 0.1)
+        self.assertGreaterEqual(first_l, official_mono + 0.12)
+
+    async def test_stagger_spreads_many_groups_without_clumping(self):
+        groups = [[str(i)] for i in range(1, 13)]
+        self.selected = lambda *args: [{"teachingClassID": str(i)} for i in range(1, 13) if self.session.counts[str(i)]]
+        task = self.start(groups, request_interval_ms=80, stagger_ms=5, verify_delay_sec=0.08)
+        await asyncio.wait_for(task, 3)
+        first_times = {cid: next(t for c, t, *_ in self.session.calls if c == cid) for cid in [str(i) for i in range(1, 13)]}
+        # Group 12 should be noticeably staggered after group 1 (55ms apart), not clumped with group 11 at 50ms.
+        self.assertGreaterEqual(first_times["12"] - first_times["1"], 0.04)
+
+    async def test_zero_verify_delay_never_spin_loops(self):
+        queries = 0
+
+        def selected(*args):
+            nonlocal queries
+            queries += 1
+            return [{"teachingClassID": "1"}] if self.session.counts["1"] >= 2 else []
+
+        self.selected = selected
+        task = self.start([["1"]], verify_delay_sec=0)
+        await asyncio.wait_for(task, 2)
+        self.assertLessEqual(queries, 4)
+        self.assertEqual(self.socket.messages[-1]["success_count"], 1)
+
+    async def test_404_and_non_login_html_never_refresh_auth_and_drop_connection(self):
+        pages = [
+            Response(self.session, status=404, text="<html><body>404 Not Found <a href='/login'>login</a></body></html>"),
+            Response(self.session, status=502, text="<html>502 Bad Gateway</html>"),
+            Response(self.session, status=200, text="<html><script>switch(x){case 1:break;}</script>busy</html>"),
+            Response(self.session, code="1", msg="已入队"),
+        ]
+        self.respond = lambda cid, count: pages[min(count - 1, len(pages) - 1)]
+        self.selected = lambda *args: [{"teachingClassID": "1"}] if self.session.counts["1"] >= 4 else []
+        await asyncio.wait_for(self.start([["1"]]), 3)
+        self.manager.refresh.assert_not_called()
+        self.assertGreaterEqual(self.session.closed_responses, 3)
+        self.assertEqual(self.socket.messages[-1]["success_count"], 1)
+
+    async def test_real_cas_login_html_triggers_auth_refresh(self):
+        new_auth = jnu_auth.AuthContext(cookie="c=2", token="new", student_code="test", source="cdp")
+
+        def refresh(*args):
+            self.manager.auth = new_auth
+            return {"connected": True}
+
+        self.manager.refresh.side_effect = refresh
+        self.respond = lambda cid, count: (
+            Response(self.session, status=200, text="<html><title>统一身份认证</title></html>")
+            if self.manager.auth is self.auth
+            else Response(self.session, code="1", msg="已入队")
+        )
+        self.selected = lambda *args: [{"teachingClassID": "1"}] if self.manager.auth is new_auth else []
+        await asyncio.wait_for(self.start([["1"]]), 3)
+        self.manager.refresh.assert_called_once()
+        self.assertEqual(self.socket.messages[-1]["success_count"], 1)
+
+    async def test_verify_error_backs_off_even_when_verify_delay_is_zero(self):
+        queries = 0
+
+        def selected(*args):
+            nonlocal queries
+            queries += 1
+            if queries == 1:
+                raise RuntimeError("HTTP 502")
+            return [{"teachingClassID": "1"}]
+
+        self.selected = selected
+        t0 = time.monotonic()
+        await asyncio.wait_for(self.start([["1"]], verify_delay_sec=0), 2)
+        self.assertEqual(queries, 2)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.22)
+
+    async def test_together_mode_staggers_priority_and_later_without_overlap(self):
+        groups = [["1"], ["2"], ["3"], ["4"], ["5"], ["6"]]
+        self.selected = lambda *args: [{"teachingClassID": str(i)} for i in range(1, 7) if self.session.counts[str(i)]]
+        task = self.start(
+            groups,
+            later_groups=["4", "5", "6"],
+            later_start_mode="together",
+            request_interval_ms=150,
+            stagger_ms=25,
+            verify_delay_sec=0.08,
+        )
+        await asyncio.wait_for(task, 3)
+        first_times = {cid: next(t for c, t, *_ in self.session.calls if c == cid) for cid in [str(i) for i in range(1, 7)]}
+        # In together mode, group 6 gets slot 5 (125ms after group 1), not slot 2 or 0.
+        self.assertGreaterEqual(first_times["6"] - first_times["1"], 0.10)

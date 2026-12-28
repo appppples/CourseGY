@@ -18,8 +18,16 @@ test('old settings are removed and old general-course delay is migrated per plan
   for(const [key,value] of Object.entries(snatchDefaults))assert.equal(state[key],value)
   for(const key of ['windowSize','hedgeCount','maxInflight','maxRounds','strictVerify','keepAliveSec','defer'])assert.ok(!(key in state))
   state.timeoutSec=4
+  state.preFireSec=1.5
+  state.staggerMs=10
   migrateSnatchSettings(state,by)
   assert.equal(state.timeoutSec,4)
+  assert.equal(state.preFireSec,1.5)
+  assert.equal(state.staggerMs,10)
+  const v2Legacy={version:2,plans:[{groups:[['1']],later:[]}],requestIntervalMs:80,timeoutSec:3,laterStartMode:'together',laterDelaySec:2}
+  migrateSnatchSettings(v2Legacy,by)
+  assert.equal(v2Legacy.preFireSec,snatchDefaults.preFireSec)
+  assert.equal(v2Legacy.staggerMs,snatchDefaults.staggerMs)
 })
 
 test('submission options contain pacing and group timing without legacy scheduler controls',()=>{
@@ -27,12 +35,13 @@ test('submission options contain pacing and group timing without legacy schedule
   const options=snatchOptions(state,plan,[{key:'A',ids:['1','2']},{key:'B',ids:['3']}],
     {'1':'2026-12-29 10:00:00','3':'2026-12-29 10:05:00'},{mode:'live_arm'})
   assert.deepEqual(options,{
-    mode:'live_arm',leak_mode:false,request_interval_ms:100,timeout_sec:2,later_start_mode:'priority_or_delay',later_delay_sec:3,
+    mode:'live_arm',leak_mode:false,request_interval_ms:100,timeout_sec:2,pre_fire_sec:2,stagger_ms:5,
+    later_start_mode:'priority_or_delay',later_delay_sec:3,
     later_groups:['3'],begin_times:{'1':'2026-12-29 10:00:00','3':'2026-12-29 10:05:00'},
   })
 })
 
-test('settings show three submission inputs and the queue preserves independent start choices',()=>{
+test('settings show five submission inputs and the queue preserves independent start choices',()=>{
   const s={...snatchDefaults,plans:[],fixed:[],wishes:{},banned:[],monday:'',seed:0,theme:0,density:0}
   const html=settings({s,data:{browsers:[],updated:'test',campus:''},all:[],auth:{}})
   assert.match(html,/data-bind="useSavedLoginCredentials"/)
@@ -41,7 +50,7 @@ test('settings show three submission inputs and the queue preserves independent 
   assert.equal((html.match(/class="settingsSection stack"/g)||[]).length,4)
   assert.ok(!html.includes('class="tiles'))
   const timing=html.match(/<div class="timingGrid">([\s\S]*?)<\/div>/)[1]
-  assert.equal((timing.match(/<input/g)||[]).length,3)
+  assert.equal((timing.match(/<input/g)||[]).length,5)
   assert.ok(!/hedge|windowSize|maxInflight|strictVerify|两波流/.test(html))
   const list=queue({plan:{groups:[['1','2'],['3']],later:['B']},by,s,ui:{expanded:new Set()},list:[]})
   assert.match(list,/data-bind="start:A"/)

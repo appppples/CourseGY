@@ -10,6 +10,7 @@ import logging
 import os
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 import webbrowser
@@ -185,6 +186,9 @@ class AuthManager:
         self.last_error: str = ""
         self.ever_connected: bool = False
         self.drop_notified: bool = False
+        self._last_cdp_info: Dict[str, Any] = {"cdp_open": False, "jnu_tab": False, "tab_title": ""}
+        self._last_cdp_port: Optional[int] = None
+        self._state_lock = threading.RLock()
         self.lock: asyncio.Lock = asyncio.Lock()
 
     def verify_alive_status(self) -> tuple[str, str]:
@@ -217,16 +221,34 @@ class AuthManager:
         return {"cdp_open": cdp_open, "jnu_tab": jnu_tab, "tab_title": tab_title}
 
     def status_dict(self, probe_cdp: bool = True) -> Dict[str, Any]:
-        cdp_info = self._cdp_tab_summary(self.cdp_port) if probe_cdp else {
-            "cdp_open": False, "jnu_tab": False, "tab_title": ""
-        }
-        batches = jnu_auth.get_selectable_batches(self.student_data) if self.student_data else []
-        a = self.auth
+        with self._state_lock:
+            port = self.cdp_port
+        if probe_cdp:
+            probed = self._cdp_tab_summary(port)
+            with self._state_lock:
+                self._last_cdp_info = probed
+                self._last_cdp_port = port
+                cdp_info = dict(probed)
+        else:
+            with self._state_lock:
+                if self._last_cdp_port == port:
+                    cdp_info = dict(self._last_cdp_info)
+                else:
+                    cdp_info = {"cdp_open": False, "jnu_tab": False, "tab_title": ""}
+        with self._state_lock:
+            a = self.auth
+            stu = self.student_data
+            offset_sec = self.server_offset_sec
+            rtt_ms = self.rtt_ms
+            clock_synced = self.clock_synced
+            last_verified_at = self.last_verified_at
+            last_error = self.last_error
+        batches = jnu_auth.get_selectable_batches(stu) if stu else []
         cookie_count = len([x for x in (a.cookie.split(";") if a and a.cookie else []) if "=" in x])
         return {
-            "connected": bool(a and self.student_data),
+            "connected": bool(a and stu),
             "source": a.source if a else "none",
-            "cdp_port": self.cdp_port,
+            "cdp_port": port,
             "cdp_open": cdp_info["cdp_open"],
             "jnu_tab": cdp_info["jnu_tab"],
             "tab_title": cdp_info["tab_title"],
@@ -234,8 +256,8 @@ class AuthManager:
             "student_code": a.student_code if a else "",
             "student_name": a.student_name if a else "",
             "campus": a.campus if a else "",
-            "campus_name": (self.student_data or {}).get("campusName", ""),
-            "college_name": (self.student_data or {}).get("collegeName", ""),
+            "campus_name": (stu or {}).get("campusName", ""),
+            "college_name": (stu or {}).get("collegeName", ""),
             "token_preview": (a.token[:8] + "…" + a.token[-4:]) if a and len(a.token) > 14 else (a.token if a else ""),
             "cookie_count": cookie_count,
             "batches": [
@@ -249,14 +271,20 @@ class AuthManager:
                 }
                 for b in batches
             ],
-            "server_offset_ms": round(self.server_offset_sec * 1000),
-            "rtt_ms": round(self.rtt_ms, 1) if self.rtt_ms is not None else None,
-            "clock_synced": self.clock_synced,
-            "last_verified_at": self.last_verified_at,
-            "error": self.last_error,
+            "server_offset_ms": round(offset_sec * 1000),
+            "rtt_ms": round(rtt_ms, 1) if rtt_ms is not None else None,
+            "clock_synced": clock_synced,
+            "last_verified_at": last_verified_at,
+            "error": last_error,
         }
 
-    def refresh(self, source: str = "auto", cdp_port: Optional[int] = None, reload_tab: bool = False) -> Dict[str, Any]:
+    def refresh(
+        self,
+        source: str = "auto",
+        cdp_port: Optional[int] = None,
+        reload_tab: bool = False,
+        sync_clock: bool = True,
+    ) -> Dict[str, Any]:
         if cdp_port:
             self.cdp_port = int(cdp_port)
         self.last_error = ""
@@ -279,7 +307,8 @@ class AuthManager:
                     self.ever_connected = True
                     self.drop_notified = False
                     self.last_verified_at = datetime.now().strftime("%H:%M:%S")
-                    self._try_sync_clock()
+                    if sync_clock:
+                        self._try_sync_clock()
                     return self.status_dict()
                 tried.append(f"CDP Token 校验失败({reason})" if reason else "CDP Token 已失效")
             else:
@@ -295,7 +324,8 @@ class AuthManager:
                     self.ever_connected = True
                     self.drop_notified = False
                     self.last_verified_at = datetime.now().strftime("%H:%M:%S")
-                    self._try_sync_clock()
+                    if sync_clock:
+                        self._try_sync_clock()
                     return self.status_dict()
                 tried.append(f"curl_input.txt 校验失败({reason})" if reason else "curl_input.txt 已过期")
             else:
@@ -309,7 +339,8 @@ class AuthManager:
                 self.ever_connected = True
                 self.drop_notified = False
                 self.last_verified_at = datetime.now().strftime("%H:%M:%S")
-                self._try_sync_clock()
+                if sync_clock:
+                    self._try_sync_clock()
                 res = self.status_dict()
                 if source == "cdp" and not cdp_open:
                     res["error"] = "调试浏览器未运行，已保留当前有效登录态"
@@ -360,16 +391,20 @@ class AuthManager:
         res["import_ok"] = True
         return res
 
-    def _try_sync_clock(self) -> None:
-        if not self.auth:
-            return
+    def _try_sync_clock(self) -> bool:
+        with self._state_lock:
+            a = self.auth
+        if not a:
+            return False
         try:
-            off, rtt = jnu_auth.sync_server_time_offset(self.auth, samples=2)
-            self.server_offset_sec = off
-            self.rtt_ms = rtt
-            self.clock_synced = True
+            off, rtt = jnu_auth.sync_server_time_offset(a, samples=2)
+            with self._state_lock:
+                self.server_offset_sec = off
+                self.rtt_ms = rtt
+                self.clock_synced = True
+            return True
         except Exception:
-            self.clock_synced = False
+            return False
 
     def sync_clock(self, samples: int = 3) -> Dict[str, Any]:
         """独立轻量教务服务器对时接口逻辑。失败时绝不亮假绿灯。"""
@@ -574,6 +609,9 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     auth_mgr = AuthManager(curl_path=curl_path)
     active_sockets: set[web.WebSocketResponse] = set()
     assist_task_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+    launch_task_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+    clock_task_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
+    bg_tasks: set[asyncio.Task] = set()
     # 全局实操单实例互斥锁状态：防止多标签页同时发起实操抢课撞锁
     live_snatch_holder: Dict[str, Any] = {"task": None, "ws": None}
 
@@ -611,13 +649,13 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                     on_event=on_evt,
                 )
                 if res.get("ok"):
-                    # 首次进入选课页时 studentInfo 可能延迟写入，短间隔重试 3 次避免竞态失败
+                    # 首次进入选课页时 studentInfo 可能延迟写入，短间隔重试避免竞态失败
                     st: Dict[str, Any] = {}
-                    for delay in (0.0, 0.45, 0.85):
+                    for delay in (0.0, 0.2, 0.4, 0.8):
                         if delay > 0:
                             await asyncio.sleep(delay)
                         async with auth_mgr.lock:
-                            st = await asyncio.to_thread(auth_mgr.refresh, "cdp", port, False)
+                            st = await asyncio.to_thread(auth_mgr.refresh, "cdp", port, False, False)
                         if st.get("connected"):
                             break
                     after_login = "minimize"  # minimize(推荐:保留CDP续签) | keep | close
@@ -644,6 +682,23 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                         "message": msg_ok if st.get("connected") else res.get("message", ""),
                         "auth": st,
                     })
+                    if st.get("connected"):
+                        # 在 assist_done 广播之后再启动后台对时，保证前端不会收到旧快照反向覆盖对时状态。
+                        prev_clock = clock_task_holder.get("task")
+                        if prev_clock and not prev_clock.done():
+                            prev_clock.cancel()
+
+                        async def sync_clock_later():
+                            with contextlib.suppress(Exception):
+                                synced = await asyncio.to_thread(auth_mgr._try_sync_clock)
+                                if synced:
+                                    await broadcast({
+                                        "type": "auth_recovered",
+                                        "message": "服务器时间校准完成",
+                                        "auth": await asyncio.to_thread(auth_mgr.status_dict, True),
+                                    })
+
+                        clock_task_holder["task"] = asyncio.create_task(sync_clock_later())
                 else:
                     await broadcast({"type": "assist_done", "ok": False, "message": res.get("message", "接力结束")})
             except asyncio.CancelledError:
@@ -711,16 +766,43 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     async def auth_launch(request: web.Request):
         body = await request.json() if request.can_read_body else {}
         port = int(body.get("cdp_port") or auth_mgr.cdp_port or 9222)
+        preferred = str(body.get("preferred_batch") or "专业课选课轮次")
+        pending_launch = launch_task_holder.get("task")
+        if pending_launch and not pending_launch.done():
+            return web.json_response({
+                "ok": True,
+                "message": f"正在启动调试浏览器 (:{auth_mgr.cdp_port})，请稍候...",
+                "auth": await asyncio.to_thread(auth_mgr.status_dict, False),
+            })
         auth_mgr.cdp_port = port
-        ok = await asyncio.to_thread(jnu_auth.launch_debug_browser, port)
-        st = await asyncio.to_thread(auth_mgr.status_dict, True)
-        if ok and not st.get("connected"):
-            credentials = await asyncio.to_thread(read_enabled_login_credentials, state_path)
-            start_fast_assist_bg(port, str(body.get("preferred_batch") or "专业课选课轮次"), credentials)
+
+        async def launch_and_assist():
+            try:
+                ok = await asyncio.to_thread(jnu_auth.launch_debug_browser, port)
+                if not ok:
+                    await broadcast({"type": "assist", "stage": "launch_failed", "message": "调试浏览器启动失败，请检查浏览器路径"})
+                    return
+                st = await asyncio.to_thread(auth_mgr.status_dict, True)
+                if not st.get("connected"):
+                    credentials = await asyncio.to_thread(read_enabled_login_credentials, state_path)
+                    start_fast_assist_bg(port, preferred, credentials)
+                    await broadcast({
+                        "type": "assist",
+                        "stage": "launched",
+                        "message": f"调试浏览器已就绪 (:{port})，请完成滑块后将自动接力登录",
+                        "auth": st,
+                    })
+                else:
+                    await broadcast({"type": "assist", "stage": "launched", "message": f"调试浏览器已就绪 (:{port})", "auth": st})
+            except Exception as exc:
+                logger.exception("launch_debug_browser background task failed")
+                await broadcast({"type": "assist", "stage": "launch_failed", "message": f"调试浏览器启动异常: {exc}"})
+
+        launch_task_holder["task"] = asyncio.create_task(launch_and_assist())
         return web.json_response({
-            "ok": ok,
-            "message": f"调试浏览器已就绪 (:{port})！请手动划完滑块，划完后 60ms 内自动秒点登录并进专业课轮次" if ok else "未能启动调试浏览器，请检查浏览器路径",
-            "auth": st,
+            "ok": True,
+            "message": f"正在启动调试浏览器 (:{port})，就绪后会自动接力登录并提取认证信息",
+            "auth": await asyncio.to_thread(auth_mgr.status_dict, False),
         })
 
     async def auth_refresh(request: web.Request):
@@ -918,8 +1000,8 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                                 return
                             txt = await r.text()
                             low = txt.lower()
-                            if "<html" in low or "<!doctype html" in low:
-                                if "统一身份认证" in txt or "cas" in low or "login" in low:
+                            if "<html" in low or "<!doctype" in low:
+                                if jnu_auth.is_login_html(txt):
                                     auth_expired = True
                                 return
                             j = json.loads(txt)
@@ -963,18 +1045,52 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         await ws.prepare(request)
         active_sockets.add(ws)
         task: Optional[asyncio.Task] = None
+        active_run_id: Any = None
 
-        async def stop():
-            nonlocal task
-            if task:
-                is_global_live = live_snatch_holder.get("task") is task
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, ConnectionError):
-                    await task
-                if is_global_live:
-                    live_snatch_holder["task"] = None
-                    live_snatch_holder["ws"] = None
-                task = None
+        class _TaggedSocket:
+            def __init__(self, inner: web.WebSocketResponse, run_id: Any):
+                self._inner = inner
+                self._run_id = run_id
+
+            async def send_json(self, data: Any):
+                if self._run_id is not None and isinstance(data, dict) and "run_id" not in data:
+                    data = {**data, "run_id": self._run_id}
+                await self._inner.send_json(data)
+
+        async def stop(req_run_id: Any = None):
+            nonlocal task, active_run_id
+            if (
+                req_run_id is not None
+                and task is not None
+                and not task.done()
+                and active_run_id is not None
+                and req_run_id != active_run_id
+            ):
+                return req_run_id
+            old_task = task
+            old_run_id = active_run_id
+            task = None
+            active_run_id = None
+            stopped_id = old_run_id if req_run_id is None else req_run_id
+            if not old_task:
+                return stopped_id
+            old_task.cancel()
+            done, _ = await asyncio.wait({old_task}, timeout=1.0)
+            if done:
+                with contextlib.suppress(asyncio.CancelledError, ConnectionError, Exception):
+                    old_task.result()
+                return stopped_id
+
+            # If cleanup exceeds 1s, unblock the websocket loop while keeping
+            # live_snatch_holder locked until old_task's own finally finishes.
+            async def finish_cancel():
+                with contextlib.suppress(asyncio.CancelledError, ConnectionError, Exception):
+                    await old_task
+
+            cleaner = asyncio.create_task(finish_cancel())
+            bg_tasks.add(cleaner)
+            cleaner.add_done_callback(bg_tasks.discard)
+            return stopped_id
 
         try:
             async for msg in ws:
@@ -986,8 +1102,11 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                         raise ValueError
                     mtype = payload.get("type")
                     if mtype == "stop":
-                        await stop()
-                        await ws.send_json({"type": "stopped"})
+                        stopped_id = await stop(payload.get("run_id"))
+                        reply: Dict[str, Any] = {"type": "stopped"}
+                        if stopped_id is not None:
+                            reply["run_id"] = stopped_id
+                        await ws.send_json(reply)
                         continue
                     if task and not task.done():
                         raise ValueError("当前连接已有任务运行中，请先停止")
@@ -1006,22 +1125,28 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                             raise ValueError("已有实操抢课任务正在运行（全局单实例互斥保护），请先停止后再启动")
                         wishes = payload.get("wishes") if isinstance(payload.get("wishes"), dict) else {}
                         opts = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+                        req_run_id = payload.get("run_id")
+                        tagged_ws = _TaggedSocket(ws, req_run_id)
 
                         async def _live_wrapper():
                             try:
-                                await run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts)
+                                await run_live_snatch(tagged_ws, auth_mgr, groups, courses, wishes, opts)
                             except asyncio.CancelledError:
                                 raise
                             except Exception as exc:
                                 logger.exception("[LIVE] unhandled exception in run_live_snatch")
                                 with contextlib.suppress(ConnectionError, RuntimeError):
-                                    await ws.send_json({"type": "error", "live": True, "message": f"实操引擎异常终止: {exc}"})
+                                    await tagged_ws.send_json({"type": "error", "live": True, "message": f"实操引擎异常终止: {exc}"})
                             finally:
-                                if live_snatch_holder.get("ws") is ws:
+                                if (
+                                    live_snatch_holder.get("ws") is ws
+                                    and live_snatch_holder.get("task") is asyncio.current_task()
+                                ):
                                     live_snatch_holder["task"] = None
                                     live_snatch_holder["ws"] = None
 
                         task = asyncio.create_task(_live_wrapper())
+                        active_run_id = req_run_id
                         live_snatch_holder["task"] = task
                         live_snatch_holder["ws"] = ws
                     else:
@@ -1150,12 +1275,18 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         guard_holder["task"] = asyncio.create_task(session_guard_loop())
 
     async def stop_guard(_app):
-        for holder in (guard_holder, assist_task_holder, live_snatch_holder):
+        to_cancel: list[asyncio.Task] = []
+        for holder in (guard_holder, assist_task_holder, launch_task_holder, clock_task_holder, live_snatch_holder):
             t = holder.get("task")
             if t and not t.done():
-                t.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await t
+                to_cancel.append(t)
+        for t in list(bg_tasks):
+            if not t.done():
+                to_cancel.append(t)
+        for t in to_cancel:
+            t.cancel()
+        if to_cancel:
+            await asyncio.gather(*to_cancel, return_exceptions=True)
 
     app.on_startup.append(start_guard)
     app.on_cleanup.append(stop_guard)

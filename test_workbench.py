@@ -500,6 +500,54 @@ class WorkbenchTests(AioHTTPTestCase):
                 await ws2.send_json(message)
                 self.assertEqual((await ws2.receive_json(timeout=2))["text"], "running")
 
+    async def test_status_dict_preserves_cached_cdp_state_when_not_probing(self):
+        mgr = wb.AuthManager(curl_path=self.root / "curl_input.txt")
+        with patch.object(wb.jnu_auth, "list_cdp_tabs", return_value=("http://127.0.0.1:9222", [{"type": "page", "url": "https://jwxk.jnu.edu.cn/xsxk/elective/grablessons", "title": "选课"}])):
+            probed = mgr.status_dict(probe_cdp=True)
+            self.assertTrue(probed["cdp_open"])
+            self.assertTrue(probed["jnu_tab"])
+        cached = mgr.status_dict(probe_cdp=False)
+        self.assertTrue(cached["cdp_open"])
+        self.assertTrue(cached["jnu_tab"])
+        mgr.cdp_port = 9333
+        changed_port = mgr.status_dict(probe_cdp=False)
+        self.assertFalse(changed_port["cdp_open"])
+
+    async def test_stale_stop_run_id_does_not_kill_new_run(self):
+        gate = asyncio.Event()
+
+        async def slow_snatch(ws, *args):
+            await ws.send_json({"type": "log", "text": "running"})
+            await gate.wait()
+
+        with patch.object(wb, "run_live_snatch", slow_snatch):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({"type": "snatch", "run_id": 2, "confirm_live": True, "groups": [["1"]]})
+                msg = await ws.receive_json(timeout=2)
+                self.assertEqual(msg["run_id"], 2)
+                # Stale stop for run_id=1 must not cancel run_id=2.
+                await ws.send_json({"type": "stop", "run_id": 1})
+                ack = await ws.receive_json(timeout=2)
+                self.assertEqual(ack, {"type": "stopped", "run_id": 1})
+                # Starting another run still hits mutex because run 2 is still alive.
+                await ws.send_json({"type": "snatch", "run_id": 3, "confirm_live": True, "groups": [["1"]]})
+                err = await ws.receive_json(timeout=2)
+                self.assertEqual(err["type"], "error")
+                await ws.send_json({"type": "stop", "run_id": 2})
+                ack2 = await ws.receive_json(timeout=2)
+                self.assertEqual(ack2, {"type": "stopped", "run_id": 2})
+
+    async def test_fetch_selected_courses_distinguishes_login_html_and_busy_html(self):
+        auth = wb.jnu_auth.AuthContext(cookie="c=1", token="t1", student_code="2025000000", source="cdp")
+        with patch.object(wb.jnu_auth.requests, "get", return_value=_FakeReqResp(status_code=200, text="<html><script>switch(x){case 1:break;}</script>busy</html>")):
+            with self.assertRaises(RuntimeError) as ctx:
+                wb.jnu_auth.fetch_selected_courses(auth, "B1", "02")
+            self.assertNotIn("登录", str(ctx.exception))
+        with patch.object(wb.jnu_auth.requests, "get", return_value=_FakeReqResp(status_code=200, text="<html><title>统一身份认证</title></html>")):
+            with self.assertRaises(RuntimeError) as ctx:
+                wb.jnu_auth.fetch_selected_courses(auth, "B1", "02")
+            self.assertIn("登录", str(ctx.exception))
+
     async def test_live_wrapper_reports_error_and_releases_mutex(self):
         async def failed_snatch(*args):
             raise RuntimeError("登录态刷新失败")

@@ -1,4 +1,4 @@
-export const snatchDefaults={requestIntervalMs:100,timeoutSec:2,laterStartMode:'priority_or_delay',laterDelaySec:3}
+export const snatchDefaults={requestIntervalMs:100,timeoutSec:2,preFireSec:2,staggerMs:5,laterStartMode:'priority_or_delay',laterDelaySec:3}
 
 export const laterStartOptions=[
   ['together','优先课和随后课同时开始'],
@@ -22,8 +22,10 @@ export function migrateSnatchSettings(state,by) {
     }
     state.version=2
   }
-  for(const key of ['windowSize','hedgeCount','maxInflight','staggerMs','maxRounds','retryMs',
-    'pollTimeoutSec','strictVerify','preFireSec','preProbeMs','pollMs','keepAliveSec','defer']) delete state[key]
+  for(const key of ['windowSize','hedgeCount','maxInflight','maxRounds','retryMs',
+    'pollTimeoutSec','strictVerify','preProbeMs','pollMs','keepAliveSec','defer']) delete state[key]
+  state.preFireSec ??= snatchDefaults.preFireSec
+  state.staggerMs ??= snatchDefaults.staggerMs
   for(const plan of state.plans) plan.later??=[]
   return state
 }
@@ -33,6 +35,8 @@ export function snatchOptions(state,plan,groups,beginTimes,{mode,leakMode=false}
     mode,leak_mode:leakMode,
     request_interval_ms:state.requestIntervalMs,
     timeout_sec:state.timeoutSec,
+    pre_fire_sec:state.preFireSec,
+    stagger_ms:state.staggerMs,
     later_start_mode:state.laterStartMode,
     later_delay_sec:state.laterDelaySec,
     later_groups:groups.filter(g=>plan.later.includes(g.key)).map(g=>g.ids[0]),

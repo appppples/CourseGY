@@ -1,4 +1,4 @@
-"""GUI course submission with independent pacing and background verification."""
+"""GUI course submission with independent pacing and low-frequency batch verification."""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +15,7 @@ import snatcher
 
 logger = logging.getLogger("workbench_server")
 VOLUNTEER_URL = f"{jnu_auth.BASE_URL}/elective/volunteer.do"
+DEFAULT_VERIFY_DELAY_SEC = 3.0
 
 
 async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
@@ -33,9 +34,16 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
 
     interval = number("request_interval_ms", 100) / 1000
     timeout = number("timeout_sec", 2)
+    pre_fire = number("pre_fire_sec", 2)
+    stagger = number("stagger_ms", 5) / 1000
     later_delay = number("later_delay_sec", 3)
-    if interval <= 0 or timeout <= 0 or later_delay < 0:
-        raise ValueError("发包间隔和超时必须大于零，延后时间不能为负数")
+    verify_delay = number("verify_delay_sec", DEFAULT_VERIFY_DELAY_SEC)
+    if interval <= 0 or timeout <= 0:
+        raise ValueError("发包间隔和超时必须大于零")
+    if pre_fire < 0 or later_delay < 0 or verify_delay < 0:
+        raise ValueError("提前量、延后时间和核验等待不能为负数")
+    if stagger < 0 or stagger > 0.05:
+        raise ValueError("首轮错峰间隔必须在 0 到 50ms 之间")
     strategy = "leak" if opts.get("leak_mode") else "sprint"
     later_groups = set(opts.get("later_groups") or []) if opts.get("mode") != "live_single" else set()
     later_mode = opts.get("later_start_mode") or "priority_or_delay"
@@ -48,22 +56,56 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
         return time.time() + (auth_mgr.server_offset_sec if auth_mgr.clock_synced else 0)
 
     launch_time = server_time()
+    official_starts = {}
     start_times = {}
     for cid in dict.fromkeys(cid for group in groups for cid in group):
+        official_at = launch_time
         start_at = launch_time
         if opts.get("mode") == "live_arm":
             begin = begin_times.get(cid)
             if begin:
-                start_at = datetime.strptime(begin, "%Y-%m-%d %H:%M:%S").replace(tzinfo=jnu_auth.CN_TZ).timestamp()
+                official_at = datetime.strptime(begin, "%Y-%m-%d %H:%M:%S").replace(tzinfo=jnu_auth.CN_TZ).timestamp()
+                # Probe continuously ahead of the opening edge; early "not open"
+                # replies keep retrying at the normal cadence until the batch opens.
+                start_at = official_at - pre_fire
+        official_starts[cid] = max(launch_time, official_at)
         start_times[cid] = max(launch_time, start_at)
+
     states = ["waiting"] * len(groups)
     priority_indices = [gi for gi, group in enumerate(groups) if group[0] not in later_groups]
     priority_done = asyncio.Event()
     if not priority_indices:
         priority_done.set()
+
+    # Assign stagger positions within each launch cohort so later groups and
+    # plans with >10 groups never pile onto the exact same millisecond.
+    cohort_pos = [0] * len(groups)
+    cohort_size = [1] * len(groups)
+    cohorts: dict[tuple[bool, float], list[int]] = {}
+    for gi, group in enumerate(groups):
+        key = (group[0] in later_groups and later_mode != "together", start_times[group[0]])
+        cohorts.setdefault(key, []).append(gi)
+    for members in cohorts.values():
+        total = len(members)
+        for pos, gi in enumerate(members):
+            cohort_pos[gi] = pos
+            cohort_size[gi] = total
+
+    def stagger_delay(gi):
+        if stagger <= 0:
+            return 0.0
+        if stagger < interval:
+            slots = max(1, int((interval + 1e-9) / stagger))
+            return (cohort_pos[gi] % slots) * stagger
+        slots = min(cohort_size[gi], 10)
+        return (cohort_pos[gi] % slots) * (interval / slots) if slots > 1 else 0.0
+
     indices = [0] * len(groups)
     attempts = [0] * len(groups)
     queued_at = [0.0] * len(groups)
+    verify_epoch = [0] * len(groups)
+    resumed_epoch = [0] * len(groups)
+    confirmed_groups: set[int] = set()
     last_emit = [0.0] * len(groups)
     queues = [asyncio.Queue() for _ in groups]
     overload_count = rate_limit_count = 0
@@ -71,15 +113,15 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
     auth_ready.set()
     refresh_lock = asyncio.Lock()
     auth_dead = False
-    batch_groups = {}
-    batch_events = {}
-    verified_by_batch = {}
+    batch_groups: dict[tuple[str, str], set[int]] = {}
+    verify_wake: dict[tuple[str, str], asyncio.Event] = {}
+    verified_by_batch: dict[tuple[str, str], set[str]] = {}
     for gi, group in enumerate(groups):
         for cid in group:
             c = courses[cid]
             pair = (str(c.get("batch_code") or ""), str(c.get("batch_type") or "02"))
             batch_groups.setdefault(pair, set()).add(gi)
-            batch_events.setdefault(pair, asyncio.Event())
+            verify_wake.setdefault(pair, asyncio.Event())
 
     def batch_of(cid):
         c = courses[cid]
@@ -150,7 +192,16 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
                 headers=a.build_headers(bt), timeout=aiohttp.ClientTimeout(total=timeout),
                 allow_redirects=False,
             ) as response:
-                return await response.text(), response.status
+                text = await response.text()
+                status = response.status
+                # Drop keep-alive connection on 404/408/5xx or unexpected busy HTML
+                # so the next retry opens a fresh TCP socket and avoids sticky bad nodes.
+                if (status >= 400 and status not in (401, 403, 429)) or (
+                    status < 400 and ("<html" in text.lower() or "<!doctype" in text.lower()) and not jnu_auth.is_login_html(text)
+                ):
+                    if hasattr(response, "close"):
+                        response.close()
+                return text, status
 
         try:
             # The deadline includes connection acquisition and response-body reading.
@@ -162,12 +213,12 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
             return "auth_fail", f"HTTP {status}", ms, a
         if status == 429:
             return "rate_limit", "HTTP 429，暂停该课 1 秒", ms, a
-        if status >= 500:
+        if status >= 400:
             return "overload", f"HTTP {status}", ms, a
         low = text.lower()
-        if "<html" in low or "<!doctype html" in low:
-            kind = "auth_fail" if any(x in low for x in ("login", "cas", "统一身份认证")) else "overload"
-            return kind, f"HTTP {status} 返回 HTML", ms, a
+        if "<html" in low or "<!doctype" in low:
+            kind = "auth_fail" if jnu_auth.is_login_html(text) else "overload"
+            return kind, f"HTTP {status} 返回{'登录页' if kind == 'auth_fail' else '非预期'} HTML", ms, a
         try:
             result = json.loads(text)
             code, message = str(result.get("code", "")), str(result.get("msg") or "")
@@ -179,36 +230,98 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
         return kind, detail, ms, a
 
     async def verify_batch(pair):
-        await batch_events[pair].wait()
+        """Silent until queued, then coalesce bursts with verify_delay before querying."""
         bc, bt = pair
+        next_allowed_query = 0.0
+        resume_threshold = verify_delay * 0.75
+        error_backoff = max(verify_delay, 0.25)
+
+        def pending_verifying():
+            return [
+                gi for gi in batch_groups[pair]
+                if states[gi] == "verifying"
+                and batch_of(groups[gi][indices[gi]]) == pair
+                and gi not in confirmed_groups
+                and resumed_epoch[gi] != verify_epoch[gi]
+            ]
+
         while any(states[gi] not in ("done", "failed") for gi in batch_groups[pair]):
+            # 1. Stay completely silent (0 queries) while nothing in this batch needs verification.
+            while True:
+                verify_wake[pair].clear()
+                if not any(states[gi] not in ("done", "failed") for gi in batch_groups[pair]):
+                    return
+                verifying = pending_verifying()
+                if verifying:
+                    break
+                await verify_wake[pair].wait()
+
+            # 2. Wait verify_delay from the earliest pending queued course (and respect
+            #    any cooldown from a prior query or error) so JNU's async queue settles
+            #    and same-wave bursts merge into a single courseResult.do request.
+            earliest_queued = min(queued_at[gi] for gi in verifying)
+            target_time = max(earliest_queued + verify_delay, next_allowed_query)
+            while True:
+                verify_wake[pair].clear()
+                if not any(states[gi] not in ("done", "failed") for gi in batch_groups[pair]):
+                    return
+                verifying = pending_verifying()
+                if not verifying:
+                    break
+                remaining = target_time - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(verify_wake[pair].wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+
+            if not pending_verifying():
+                continue
+
+            # 3. Query official selected courses once for this batch.
             await auth_ready.wait()
             a = auth_mgr.auth
+            query_started = time.monotonic()
+            next_allowed_query = query_started + verify_delay
             try:
-                query_started = time.monotonic()
                 items = await asyncio.to_thread(jnu_auth.fetch_selected_courses, a, bc, bt, timeout)
             except Exception as exc:
                 detail = str(exc)
                 if any(x in detail for x in ("302", "401", "403", "登录")):
                     await refresh_auth(a)
+                    # Auth recovered cleanly; allow immediate re-check without an extra backoff.
+                    next_allowed_query = 0.0
                 else:
-                    await send_log(f"官方课表暂时无法核验，稍后重试：{detail}")
-            else:
-                ids = {str(item.get("teachingClassID") or item.get("teachingClassId") or "") for item in items}
-                ids.discard("")
-                verified_by_batch[pair] = ids
-                await ws.send_json({"type": "verified", "class_ids": sorted(set().union(*verified_by_batch.values()))})
-                now = time.monotonic()
-                for gi in batch_groups[pair]:
-                    if states[gi] in ("done", "failed"):
-                        continue
-                    selected = next((cid for cid in groups[gi] if cid in ids), None)
-                    if selected:
-                        queues[gi].put_nowait((groups[gi].index(selected), "verified", "官方课表确认已选", None, a))
-                    elif states[gi] == "verifying" and batch_of(groups[gi][indices[gi]]) == pair:
-                        if query_started >= queued_at[gi] and now - queued_at[gi] >= max(2.0, timeout):
-                            queues[gi].put_nowait((indices[gi], "resume", "课表仍未见当前班，继续尝试当前班", None, a))
-            await asyncio.sleep(0.8)
+                    next_allowed_query = time.monotonic() + error_backoff
+                    await send_log(f"官方课表暂时无法核验，{error_backoff:g}s 后重试：{detail}")
+                continue
+
+            ids = {str(item.get("teachingClassID") or item.get("teachingClassId") or "") for item in items}
+            ids.discard("")
+            verified_by_batch[pair] = ids
+            await ws.send_json({
+                "type": "verified",
+                "class_ids": sorted(set().union(*verified_by_batch.values())),
+            })
+
+            # 4. Reconcile active groups in this batch.
+            for gi in batch_groups[pair]:
+                if states[gi] in ("waiting", "done", "failed") or gi in confirmed_groups:
+                    continue
+                selected = next((cid for cid in groups[gi] if cid in ids), None)
+                if selected:
+                    confirmed_groups.add(gi)
+                    queues[gi].put_nowait((groups[gi].index(selected), "verified", "官方课表确认已选", None, a))
+                elif (
+                    states[gi] == "verifying"
+                    and batch_of(groups[gi][indices[gi]]) == pair
+                    and resumed_epoch[gi] != verify_epoch[gi]
+                    and query_started >= queued_at[gi]
+                    and query_started - queued_at[gi] >= resume_threshold
+                ):
+                    resumed_epoch[gi] = verify_epoch[gi]
+                    queues[gi].put_nowait((indices[gi], "resume", "课表仍未见当前班，继续尝试当前班", None, a))
 
     async def run_group(session, gi):
         nonlocal overload_count, rate_limit_count
@@ -221,7 +334,7 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
             if later_mode == "after_priority":
                 await priority_done.wait()
             else:
-                remaining = start_times[group[0]] + later_delay - server_time()
+                remaining = official_starts[group[0]] + later_delay - server_time()
                 if remaining > 0:
                     try:
                         await asyncio.wait_for(priority_done.wait(), remaining)
@@ -245,7 +358,7 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
                     await wait_for_open(cid)
                 states[gi] = "sending"
                 terminal = None
-                next_start = time.monotonic()
+                next_start = time.monotonic() + (stagger_delay(gi) if rank == 0 else 0.0)
                 await emit(gi, cid, rank, "持续提交中", force=True)
                 while True:
                     pending = {task for task in pending if not task.done()}
@@ -259,7 +372,6 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
                         now = time.monotonic()
                         if now >= next_start:
                             attempts[gi] += 1
-                            batch_events[batch_of(cid)].set()
                             pending.add(asyncio.create_task(submit(rank, cid)))
                             next_start = now + interval
                         wait = max(0, next_start - time.monotonic())
@@ -279,14 +391,19 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
                         await refresh_auth(used_auth)
                     elif kind in ("queued", "already"):
                         if states[gi] != "verifying":
+                            verify_epoch[gi] += 1
                             queued_at[gi] = time.monotonic()
+                            states[gi] = "verifying"
+                            terminal = None
+                            verify_wake[batch_of(cid)].set()
                             await emit(gi, cid, rank, "已入队待核验", detail, ms, force=True)
-                        states[gi] = "verifying"
-                        terminal = None
+                        else:
+                            terminal = None
                     elif kind == "resume":
                         if states[gi] == "verifying":
                             states[gi] = "sending"
-                            next_start = time.monotonic()
+                            queued_at[gi] = 0.0
+                            next_start = time.monotonic() + stagger_delay(gi)
                             await emit(gi, cid, rank, "继续提交当前班", detail, force=True)
                     elif kind in ("full", "hard_fail"):
                         if states[gi] != "verifying":
@@ -308,7 +425,7 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
                 priority_done.set()
             for pair in batch_groups:
                 if gi in batch_groups[pair]:
-                    batch_events[pair].set()
+                    verify_wake[pair].set()
 
     async def keep_alive(session):
         first_start = min(start_times[group[0]] for group in groups)
@@ -327,9 +444,9 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
                     headers=a.build_headers(), timeout=aiohttp.ClientTimeout(total=5), allow_redirects=False,
                 ) as response:
                     text = await response.text()
-                    low = text.lower()
-                    login_page = any(x in low for x in ("<html", "<!doctype")) and any(x in low for x in ("login", "cas", "统一身份认证"))
-                    if response.status in (301, 302, 401, 403) or (response.status < 500 and login_page):
+                    if response.status in (301, 302, 303, 307, 308, 401, 403) or (
+                        response.status == 200 and jnu_auth.is_login_html(text)
+                    ):
                         await refresh_auth(a)
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
                 pass
@@ -342,7 +459,10 @@ async def run_live_snatch(ws, auth_mgr, groups, courses, wishes, opts):
             "after_priority": "随后课等待优先课处理完",
             "priority_or_delay": f"随后课在优先课处理完或开抢 {later_delay:g}s 后启动，以先到者为准",
         }[later_mode]
-        await send_log(f"优先课全量并发，每课 {interval * 1000:g}ms 发起一次，请求超时 {timeout:g}s，{later_text}")
+        await send_log(
+            f"优先课全量并发，每课 {interval * 1000:g}ms 发起一次，首轮错峰 {stagger * 1000:g}ms，"
+            f"请求超时 {timeout:g}s，核验合并等待 {verify_delay:g}s，{later_text}"
+        )
         jobs = [asyncio.create_task(run_group(session, gi)) for gi in range(len(groups))]
         jobs += [asyncio.create_task(verify_batch(pair)) for pair in batch_groups]
         keeper = asyncio.create_task(keep_alive(session))

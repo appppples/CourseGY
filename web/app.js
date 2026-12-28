@@ -1,20 +1,21 @@
 import {prepare,conflict,issues,solve,unique,escape as e,periods,defaults,setPeriods,blocked} from './scheduler.js'
 import {timetable,ghostMarkup} from './timetable.js'
 import {calendar,download,png} from './exporter.js'
-import {shell,planner,library,smart,command,radar,settings,results,diagList,tool,btn,chip,select,icon,timingOptions} from './views.js'
+import {shell,planner,library,smart,command,commandCounters,commandRows,commandLog,radar,radarLiveText,settings,results,diagList,tool,btn,chip,select,icon,timingOptions} from './views.js'
 import {snatchDefaults,migrateSnatchSettings,snatchOptions,laterStartDescription} from './snatch.js'
 
 const $=selector=>document.querySelector(selector), dialog=$('dialog')
 const ui={q:'',tab:0,cell:'',expanded:new Set(),safe:false,open:false,star:false,
   sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null,addTo:'priority',nature:'all'}
 const watch={on:false,count:0,updated:''}
-const newRun=()=>({active:false,live:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
-let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
+const newRun=()=>({id:0,active:false,live:false,stopping:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
+let s,data,all,by,page=0,offset=0,ws,run=newRun(),runSeq=0,options,solutions,drag,toastTimer,audio
 let auth={connected:false,source:'none',cdp_open:false,clock_synced:false,server_offset_ms:0,rtt_ms:null}
 let loginCredential={configured:false,username:''}
 let diag=null
 let previewId=null, previewTimer=null
 let autoSnatchQueue=[]
+let stopRetryTimer=null, stopUnlockTimer=null
 
 const plan=()=>s.plans[s.active]
 const fixed=()=>s.fixed.map(i=>by[i]).filter(Boolean)
@@ -158,23 +159,44 @@ function tick() {
     .map(n=>String(n).padStart(2,'0')).join(':')+'.'+String(ms%1000).padStart(3,'0')
 }
 
+function updateLivePanels() {
+  if(page===1 && $('#cmdRows') && $('#cmdLog')) {
+    const ctx={s,by,plan:plan(),run}
+    $('#cmdRows').innerHTML=commandRows(ctx)
+    $('#cmdLog').innerHTML=commandLog(ctx)
+    if($('#cmdCounters')) $('#cmdCounters').innerHTML=commandCounters(ctx)
+    return true
+  }
+  if(page===2 && $('#radarLiveStatus')) {
+    $('#radarLiveStatus').textContent=radarLiveText({by,run})
+    return true
+  }
+  return false
+}
+
 function connect() {
   ws=new WebSocket(`ws://${location.host}/ws`)
   ws.onopen=()=>{shell(context());icons();tick()}
   ws.onclose=()=>{
     if(run.active)run.log.unshift('WebSocket 连接断开，任务已停止')
     run.active=false
+    run.stopping=false
+    clearTimeout(stopRetryTimer)
+    clearTimeout(stopUnlockTimer)
+    stopRetryTimer=null
+    stopUnlockTimer=null
     render()
     setTimeout(connect,2500)
   }
   ws.onmessage=ev=>{
     const m=JSON.parse(ev.data)
     if(m.type==='assist') {
+      if(m.auth) { auth=m.auth; render() }
       notify(m.message)
       return
     }
     if(m.type==='assist_done') {
-      if(m.auth) { auth=m.auth; sync().finally(()=>render()) }
+      if(m.auth) { auth=m.auth; render() }
       notify(m.message)
       return
     }
@@ -205,13 +227,18 @@ function connect() {
       }
       return
     }
+    if(m.run_id!=null && m.run_id!==run.id) return
+    if(m.type==='stopped' && !run.active) return
+    let partialOnly=false
     if(m.type==='step') {
       run.steps[m.group]=m
       if(m.overload_count!=null) run.overloadCount=m.overload_count
       if(m.rate_limit_count!=null) run.rateLimitCount=m.rate_limit_count
       run.log.unshift(`${time()}  ${m.cid}  P${m.rank} ${m.phase}${m.detail?' · '+m.detail:''}`)
+      partialOnly=true
     } else if(m.type==='log') {
       run.log.unshift(`${time()}  ${m.text}`)
+      partialOnly=true
     } else if(m.type==='verified') {
       const ids=(m.class_ids||[]).filter(id=>by[id])
       if(ids.some(id=>!s.fixed.includes(id))) {
@@ -221,6 +248,11 @@ function connect() {
       run.log.unshift(`${time()}  官方已选已更新，共 ${m.class_ids?.length||0} 门`)
     } else {
       run.active=false
+      run.stopping=false
+      clearTimeout(stopRetryTimer)
+      clearTimeout(stopUnlockTimer)
+      stopRetryTimer=null
+      stopUnlockTimer=null
       if(m.overload_count!=null) run.overloadCount=m.overload_count
       if(m.rate_limit_count!=null) run.rateLimitCount=m.rate_limit_count
       run.log.unshift(`${time()}  `+(m.type==='done'?`实操结束 · 成功 ${m.success_count||0} 组 · 未中 ${m.failed_count||0} 组 · ${m.ms} ms`:m.message||'任务已停止'))
@@ -241,7 +273,9 @@ function connect() {
       }
     }
     run.log.splice(160)
-    if(page===1||page===2)render()
+    if(page===1||page===2) {
+      if(!partialOnly || !updateLivePanels()) render()
+    }
   }
 }
 
@@ -291,7 +325,7 @@ function askConfirmLive(mode,singleId=null) {
     : '当前未完成教务对时（暂按本机时间，强烈建议先点「校准时间」）'
   const startDesc=mode==='liveSingle'?'单课立即启动':`优先课全量启动，${laterStartDescription(s)}`
   const desc=mode==='liveArm'
-    ? `将按${clockDesc}等待各自批次开抢。${startDesc}。每课每 ${s.requestIntervalMs}ms 发起请求，超时 ${s.timeoutSec}s。`
+    ? `将按${clockDesc}等待各自批次开抢，并提前 ${s.preFireSec}s 持续发包。${startDesc}。每课每 ${s.requestIntervalMs}ms 发起请求，超时 ${s.timeoutSec}s。`
     : `将向 volunteer.do 发起真实选课请求。${startDesc}，每课每 ${s.requestIntervalMs}ms 发起请求，超时 ${s.timeoutSec}s。`
   window.__pendingLive={mode,groups,beginTime,leakMode:mode==='liveSingle',stayOnPage:mode==='liveSingle'&&page===2}
   show(titleMap[mode]||'确认实操抢课',`<div class="stack">
@@ -317,10 +351,15 @@ function askConfirmLive(mode,singleId=null) {
 function executeLive({mode,groups,beginTime,leakMode=false,stayOnPage=false}) {
   const modeMap={liveArm:'live_arm',liveNow:'live_now',liveGeneral:'live_general',liveSingle:'live_single'}
   const effBegin=beginTime??targetBatchFor(groups)?.begin_time??''
-  run={...newRun(),groups,active:true,live:true}
+  clearTimeout(stopRetryTimer)
+  clearTimeout(stopUnlockTimer)
+  stopRetryTimer=null
+  stopUnlockTimer=null
+  run={...newRun(),id:++runSeq,groups,active:true,live:true}
   run.log.push(`${time()}  [LIVE] 启动真实抢课引擎 (${modeMap[mode]}${mode==='liveArm'&&effBegin?' · 目标 '+effBegin:''})`)
   ws.send(JSON.stringify({
     type:'snatch',
+    run_id:run.id,
     confirm_live:true,
     groups,
     wishes:s.wishes||{},
@@ -517,6 +556,7 @@ function schedulePreview(ghost) {
 function show(title,body,wide=false) {
   const toast=$('#toast')
   document.body.append(toast)
+  delete dialog.dataset.modal
   dialog.className=wide?'wide':''
   dialog.innerHTML=`<div class="row dialogTitle"><h2>${title}</h2><div class="grow"></div>${tool('close','x','关闭')}</div>${body}`
   if(!dialog.open)dialog.showModal()
@@ -856,14 +896,32 @@ document.addEventListener('click',async ev=>{
       case 'nav':return go(+id)
       case 'close':return dialog.close()
       case 'command':return go(1)
-      case 'connection':await fetchAuthStatus(true);return openConnectionModal()
+      case 'connection':{
+        const prevAuth=JSON.stringify(auth)
+        openConnectionModal()
+        dialog.dataset.modal='connection'
+        fetchAuthStatus(true).then(()=>{
+          const changed=JSON.stringify(auth)!==prevAuth
+          if(changed) {
+            shell(context());icons();tick()
+            if(page!==0 && !run.active) render()
+          }
+          if(changed && dialog.open && dialog.dataset.modal==='connection') {
+            const advOpen=Boolean(dialog.querySelector('.advBox')?.open)
+            openConnectionModal()
+            dialog.dataset.modal='connection'
+            if(advOpen && dialog.querySelector('.advBox')) dialog.querySelector('.advBox').open=true
+          }
+        })
+        return
+      }
       case 'launchCdp':{
         const pref=batch()?.name||'专业课选课轮次'
-        const res=await postApi('auth/launch-browser',{cdp_port:+(s.cdpPort||9222),preferred_batch:pref})
-        auth=res.auth||auth
         dialog.close()
-        render()
-        notify(res.message)
+        notify('正在唤起调试浏览器，登录后会自动提取认证信息')
+        postApi('auth/launch-browser',{cdp_port:+(s.cdpPort||9222),preferred_batch:pref})
+          .then(res=>{if(!res.ok)notify(res.message)})
+          .catch(error=>notify(error.message))
         return
       }
       case 'assistLogin':{
@@ -1047,7 +1105,47 @@ document.addEventListener('click',async ev=>{
         dialog.close()
         if(window.__pendingLive){const pending=window.__pendingLive;window.__pendingLive=null;executeLive(pending)}
         return
-      case 'stop':autoSnatchQueue=[];if(online())ws.send(JSON.stringify({type:'stop'}));return
+      case 'stop':{
+        if(!run.active||run.stopping)return
+        const targetRunId=run.id
+        autoSnatchQueue=[]
+        run.stopping=true
+        render()
+        const sendStop=()=>{
+          if(!run.active||!run.stopping||run.id!==targetRunId)return false
+          if(online()) {
+            try { ws.send(JSON.stringify({type:'stop',run_id:targetRunId})); return true }
+            catch {
+              run.stopping=false
+              render()
+              notify('停止命令发送失败，请重试')
+              return false
+            }
+          }
+          run.active=false
+          run.stopping=false
+          render()
+          notify('本地服务未连接，任务已随断连停止')
+          return false
+        }
+        clearTimeout(stopRetryTimer)
+        clearTimeout(stopUnlockTimer)
+        stopRetryTimer=null
+        stopUnlockTimer=null
+        if(sendStop()) {
+          stopRetryTimer=setTimeout(()=>{
+            stopRetryTimer=null
+            if(!run.active||!run.stopping||run.id!==targetRunId)return
+            if(sendStop()) {
+              stopUnlockTimer=setTimeout(()=>{
+                stopUnlockTimer=null
+                if(run.active&&run.stopping&&run.id===targetRunId){run.stopping=false;render();notify('停止等待超时，请重试')}
+              },1500)
+            }
+          },1500)
+        }
+        return
+      }
       case 'miss':{
         const missed=Object.values(run.steps)
           .filter(m=>m?.cid && by[m.cid] && m.phase && !m.phase.includes('成功') && m.phase!=='模拟确认' && m.phase!=='已选跳过')
@@ -1141,7 +1239,7 @@ document.addEventListener('change',async({target:t})=>{
   if(k==='sound'&&v)enableSound()
   if(k.startsWith('wish:'))s.wishes[k.slice(5)]=+v
   else if(['active','interval','cdpPort'].includes(k)) s[k]=Math.max(0,parseInt(v,10)||0)
-  else if(['requestIntervalMs','timeoutSec','laterDelaySec'].includes(k)) {
+  else if(['requestIntervalMs','timeoutSec','preFireSec','staggerMs','laterDelaySec'].includes(k)) {
     if(!t.validity.valid){render();return notify('请输入有效的提交参数')}
     s[k]=Number(v)
   }

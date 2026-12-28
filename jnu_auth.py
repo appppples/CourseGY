@@ -882,7 +882,7 @@ async def watch_and_fast_assist_cdp(
         while time.monotonic() < deadline:
             now = time.monotonic()
             # 1. 连接目标标签页，或定期巡检是否新开了更高优先级的 jwxk 选课标签页
-            if ws is None or (now - last_tab_scan >= 0.8):
+            if ws is None or (now - last_tab_scan >= 0.2):
                 last_tab_scan = now
                 base, tabs = await asyncio.to_thread(list_cdp_tabs, port)
                 if not base:
@@ -963,7 +963,8 @@ async def watch_and_fast_assist_cdp(
                 elif st.get("hasToken") and not st.get("hasModal") and not st.get("hasStartBtn"):
                     if home_token_since == 0.0:
                         home_token_since = now
-                    elif now - home_token_since >= 3.5:
+                    home_wait = 1.2 if st.get("hasStudentInfo") else 2.5
+                    if now - home_token_since >= home_wait:
                         await emit("ready", "已在选课首页获取到有效 Token，正在提取登录态...")
                         return {"ok": True, "stage": "ready", "href": st.get("href", ""), "message": "已自动完成登录接力并提取 Token！"}
                 await asyncio.sleep(0.04)
@@ -972,7 +973,7 @@ async def watch_and_fast_assist_cdp(
             if page_kind == "course" and st.get("hasToken"):
                 if course_token_since == 0.0:
                     course_token_since = now
-                if st.get("hasStudentInfo") or (now - course_token_since >= 1.8):
+                if st.get("hasStudentInfo") or (now - course_token_since >= 1.2):
                     await emit("ready", "已进入选课页面，正在提取完整 Cookie 与 Token...")
                     return {"ok": True, "stage": "ready", "href": st.get("href", ""), "message": "已自动完成登录接力并进入选课页面！"}
                 await asyncio.sleep(0.08)
@@ -1142,6 +1143,27 @@ def parse_curl_file(filepath: str) -> Optional[AuthContext]:
         return parse_curl_text(f.read())
 
 
+def is_login_html(text: str) -> bool:
+    """严格判定是否为 CAS/统一身份认证登录页 HTML，避免把网关/WAF 报错页里的 JS `case`/页脚链接误判为掉登录。"""
+    low = (text or "").lower()
+    if "<html" not in low and "<!doctype" not in low:
+        return False
+    if any(marker in low for marker in (
+        "统一身份认证",
+        "icas.jnu.edu.cn",
+        "/cas/login",
+        "cas/login",
+        "id=\"loginform\"",
+        "id='loginform'",
+        "id=\"casloginform\"",
+        "id='casloginform'",
+    )):
+        return True
+    return ('type="password"' in low or "type='password'" in low) and any(
+        field in low for field in ('name="username"', "name='username'", "j_username", "id=\"username\"", "id='username'")
+    )
+
+
 def verify_student_status(
     auth: AuthContext,
     fallback_student_code: str = "",
@@ -1168,16 +1190,15 @@ def verify_student_status(
         return "auth_fail", None, f"HTTP {r.status_code} 登录态失效"
     if r.status_code >= 500 or r.status_code == 429:
         return "transient", None, f"HTTP {r.status_code} 服务端繁忙"
+    if r.status_code != 200:
+        return "transient", None, f"HTTP {r.status_code}"
 
     txt = r.text or ""
     low = txt.lower()
     if "<html" in low or "<!doctype html" in low:
-        if "统一身份认证" in txt or "icas.jnu.edu.cn" in low or "/cas/login" in low or "login" in low:
+        if is_login_html(txt):
             return "auth_fail", None, "服务端返回登录页 HTML"
         return "transient", None, f"HTTP {r.status_code} 返回非预期 HTML"
-
-    if r.status_code != 200:
-        return "transient", None, f"HTTP {r.status_code}"
 
     try:
         j = r.json()
@@ -1381,8 +1402,11 @@ def fetch_selected_courses(
         raise RuntimeError(f"拉取官方已选课表失败 (HTTP {r.status_code})")
 
     txt = r.text or ""
-    if "<html" in txt.lower() or "<!doctype html" in txt.lower():
-        raise RuntimeError("拉取官方已选课表失败：返回 HTML（可能登录已过期）")
+    low = txt.lower()
+    if "<html" in low or "<!doctype" in low:
+        if is_login_html(txt):
+            raise RuntimeError("拉取官方已选课表失败：登录态已失效（返回登录页 HTML）")
+        raise RuntimeError("拉取官方已选课表失败：网关返回非预期 HTML（稍后重试）")
 
     try:
         j = r.json()

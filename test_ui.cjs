@@ -8,11 +8,20 @@ async function test(){
     const page=await browser.newPage({viewport:{width:1440,height:900}})
     await page.addInitScript(()=>{
       const send=WebSocket.prototype.send
+      window.capturedStops=0
       WebSocket.prototype.send=function(raw){
         const message=JSON.parse(raw)
         if(message.type==='snatch'){
           window.capturedSnatch=message
-          this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'done',live:true,ms:0,success_count:0,failed_count:0})}))
+          window.activeWs=this
+          if(!window.holdLiveForStopTest){
+            this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'done',run_id:message.run_id,live:true,ms:0,success_count:0,failed_count:0})}))
+          }
+          return
+        }
+        if(message.type==='stop'&&window.holdLiveForStopTest){
+          window.capturedStops++
+          this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'stopped',run_id:message.run_id})}))
           return
         }
         return send.call(this,raw)
@@ -101,14 +110,14 @@ async function test(){
     await snap('radar')
     await click('watch')
     await click('nav',3)
-    assert.equal(await page.locator('.timingGrid input').count(),3)
+    assert.equal(await page.locator('.timingGrid input').count(),5)
     assert.equal(await page.locator('[data-bind=laterStartMode] option').count(),3)
     await page.locator('[data-bind=laterStartMode]').selectOption('together')
-    assert.equal(await page.locator('.timingGrid input').count(),2)
+    assert.equal(await page.locator('.timingGrid input').count(),4)
     await page.locator('[data-bind=laterStartMode]').selectOption('after_priority')
-    assert.equal(await page.locator('.timingGrid input').count(),2)
+    assert.equal(await page.locator('.timingGrid input').count(),4)
     await page.locator('[data-bind=laterStartMode]').selectOption('priority_or_delay')
-    assert.equal(await page.locator('.timingGrid input').count(),3)
+    assert.equal(await page.locator('.timingGrid input').count(),5)
     assert.equal(await page.locator('[data-bind=windowSize],[data-bind=hedgeCount],[data-bind=strictVerify]').count(),0)
     await page.locator('[data-bind=requestIntervalMs]').fill('80')
     await page.locator('[data-bind=requestIntervalMs]').press('Tab')
@@ -159,11 +168,33 @@ async function test(){
     const sent=await page.evaluate(()=>window.capturedSnatch)
     assert.equal(sent.options.request_interval_ms,80)
     assert.equal(sent.options.timeout_sec,2)
+    assert.equal(sent.options.pre_fire_sec,2)
+    assert.equal(sent.options.stagger_ms,5)
     assert.equal(sent.options.later_start_mode,'priority_or_delay')
     assert.ok(sent.options.later_groups.length>0)
     assert.ok(sent.groups.flat().every(cid=>Object.hasOwn(sent.options.begin_times,cid)))
     assert.ok(!Object.hasOwn(sent.options,'window_size'))
     assert.ok(!Object.hasOwn(sent.options,'hedge_count'))
+    // Verify streaming step updates keep the stop button DOM node intact so one click always works.
+    await page.evaluate(()=>{window.holdLiveForStopTest=true;window.capturedStops=0})
+    await click('liveArm')
+    await click('confirmLive')
+    await page.waitForSelector('[data-act="stop"]')
+    const sameStopBtn=await page.evaluate(()=>{
+      const btn=document.querySelector('.countdown [data-act="stop"]')
+      const cid=window.capturedSnatch.groups[0][0]
+      for(let i=1;i<=10;i++){
+        window.activeWs.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({
+          type:'step',group:cid,cid,rank:1,phase:'持续重试中',detail:'繁忙',ms:20,attempts:i,live:true,overload_count:i,rate_limit_count:0,
+        })}))
+      }
+      return btn===document.querySelector('.countdown [data-act="stop"]')
+        && document.querySelector('#cmdRows')?.textContent.includes('持续重试中')
+        && document.querySelector('#cmdCounters')?.textContent.includes('10 次')
+    })
+    assert.equal(sameStopBtn,true,'streaming step updates must not recreate the stop button')
+    await page.locator('.countdown .split > button[data-act="stop"]').click()
+    await page.waitForFunction(()=>window.capturedStops===1)
     assert.deepEqual(errors,[])
   }finally{await browser.close()}
 }

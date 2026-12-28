@@ -303,15 +303,41 @@ export function diagList(diag) {
   }).join('')}</div>`
 }
 
+export function commandCounters({run}) {
+  return `${run.overloadCount?chip(`5xx/超时重打 ${run.overloadCount} 次`,1):''}${run.rateLimitCount?chip(`429 限流 ${run.rateLimitCount} 次`,4):''}`
+}
+
+export function commandRows({s,by,plan,run}) {
+  const rows=run.groups??plan.groups
+  return rows.map((g,i)=>{
+    const step=run.steps[g[0]],c=by[step?.cid||g[0]]
+    if(!c)return ''
+    const isSkipped=!step && s.fixed.some(fid=>by[fid]?.key===c.key)
+    const stText=step?`P${step.rank} ${step.phase}`:(isSkipped?'已选跳过':'排队待命')
+    const stTone=!step?(isSkipped?0:2):(step.phase?.includes('成功'))?0:(step.phase?.includes('未中')||step.phase?.includes('满员')||step.phase?.includes('失败')||step.phase?.includes('未开放')||step.phase?.includes('未落袋')||step.phase?.includes('429'))?4:(step.phase?.includes('已入队'))?2:1
+    return `<tr><td>${i+1}</td><td>${e(c.name)}<small>${e(c.teacher)}${c.batch_type==='01'?` · 志愿 ${s.wishes[c.id]||1}`:''}</small></td>
+    <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(e(stText),stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
+  }).join('')
+}
+
+export function commandLog({run}) {
+  return run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」查看连接状态，或选择「实操倒计时待命」'
+}
+
+export function radarLiveText({by,run}) {
+  const lastStep=run?.active&&run?.live?Object.values(run.steps||{})[0]:null
+  return `实时秒抢进行中 · ${lastStep?`${by[lastStep.cid]?.name||lastStep.cid} · ${lastStep.phase}`:'正在提交 volunteer.do'}`
+}
+
 export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth,diag}) {
-  const rows=run.groups??plan.groups, problems=issues(list), a=auth||{}
+  const problems=issues(list), a=auth||{}
   const effBatch=targetBatch||batch||{}
   const beginStr=effBatch.begin_time||''
   const clockLabel=a.clock_synced
     ? `服务器偏差 ${(a.server_offset_ms/1000).toFixed(3)}s · RTT ${a.rtt_ms??'-'}ms`
     : '未对时 · 点击「校准时间」对齐教务服务器时钟'
   const modeTag=run.active?chip('实操运行中 · LIVE',4):chip('实操待命',0)
-  const engChip=`全量并发 · 每课 ${s.requestIntervalMs}ms · 超时 ${s.timeoutSec}s`
+  const engChip=`全量并发 · 每课 ${s.requestIntervalMs}ms · 错峰 ${s.staggerMs}ms · 提前 ${s.preFireSec}s · 超时 ${s.timeoutSec}s`
   return `<div class="page commandPage stack pageEnter"><section class="panel stack countdown">
     <div class="row">
       <h3>${beginStr?`距 ${e(beginStr)} 开抢`:'暂无预设开抢时间'} · ${a.clock_synced?'已对齐教务服务器时间':'本机时间（未对时）'}</h3>
@@ -324,7 +350,7 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
     <div class="row"><strong id="countdown"></strong><div class="grow"></div>
       ${split(
         run.active?'stop':'liveArm',
-        run.active?(icon('square')+'停止当前任务'):(icon('rocket')+'实操倒计时待命'),
+        run.active?(run.stopping?'正在停止…':icon('square')+'停止当前任务'):(icon('rocket')+'实操倒计时待命'),
         btn('liveNow','⚡ 立即实操开抢','','bad')+
         btn('liveGeneral','实操仅提交通选预选')+
         btn('stop','停止任务')
@@ -334,8 +360,7 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
       ${chip(a.connected?`${a.source.toUpperCase()} 认证存活 · ${a.student_name}`:'未认证 · 请先抓Token/导cURL',a.connected?0:4)}
       ${chip(clockLabel,a.clock_synced?0:1)}
       ${btn('nav',icon('sliders-horizontal')+engChip,'3','tiny tone2','提交设置')}
-      ${run.overloadCount?chip(`5xx/超时重打 ${run.overloadCount} 次`,1):''}
-      ${run.rateLimitCount?chip(`429 限流 ${run.rateLimitCount} 次`,4):''}
+      <span id="cmdCounters" style="display:contents">${commandCounters({run})}</span>
       ${chip(`${problems.length} 项待核 · ${sum(list)}/22 学分`,problems.length?4:0)}
       ${chip('安全护栏：严禁自动退课',2)}
     </div>
@@ -343,16 +368,8 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
   </section>
     <div class="cols grow"><section class="panel scroll"><h2>实时队列执行监控 ${chip(run.live?'独立提交 · 官方核验':'实操队列',run.live?0:2)}</h2>
     <table><thead><tr><th>#</th><th>课程 / 老师</th><th>教学班</th><th>类型</th><th>状态</th><th>尝试</th><th>耗时</th></tr></thead>
-    <tbody>${rows.map((g,i)=>{
-      const step=run.steps[g[0]],c=by[step?.cid||g[0]]
-      if(!c)return ''
-      const isSkipped=!step && s.fixed.some(fid=>by[fid]?.key===c.key)
-      const stText=step?`P${step.rank} ${step.phase}`:(isSkipped?'已选跳过':'排队待命')
-      const stTone=!step?(isSkipped?0:2):(step.phase?.includes('成功'))?0:(step.phase?.includes('未中')||step.phase?.includes('满员')||step.phase?.includes('失败')||step.phase?.includes('未开放')||step.phase?.includes('未落袋')||step.phase?.includes('429'))?4:(step.phase?.includes('已入队'))?2:1
-      return `<tr><td>${i+1}</td><td>${e(c.name)}<small>${e(c.teacher)}${c.batch_type==='01'?` · 志愿 ${s.wishes[c.id]||1}`:''}</small></td>
-      <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(stText,stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
-    }).join('')}</tbody></table></section>
-    <div class="stack"><section class="panel stack grow"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」查看连接状态，或选择「实操倒计时待命」'}</div></section>
+    <tbody id="cmdRows">${commandRows({s,by,plan,run})}</tbody></table></section>
+    <div class="stack"><section class="panel stack grow"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div id="cmdLog" class="log grow scroll">${commandLog({run})}</div></section>
     <section class="panel stack verify"><h2>官方课表终验 (courseResult.do)</h2><h3>已核验落袋 ${s.fixed.length} 门</h3>
     <div class="flow">${s.fixed.map(id=>chip(e(by[id]?.name||id))).join('')||'<small>尚未同步官方已选</small>'}</div>
     <div class="flow">${btn('syncSelected',icon('cloud-download')+'云端拉取官方已选','','primary')}${btn('miss','未中课程转捡漏','','outline')}</div></section></div>
@@ -362,7 +379,6 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
 export function radar({s,by,watch,auth,run}) {
   const a=auth||{}
   const liveLabel=a.connected?'云端余量雷达 (capacity.do)':'本地目录雷达（认证后自动切云端 capacity.do）'
-  const lastStep=run?.active&&run?.live?Object.values(run.steps||{})[0]:null
   return `<div class="page stack pageEnter"><section class="panel stack">
     <div class="flow"><h3><i class="status ${a.connected?'':'warn'}"></i>${liveLabel} · ${watch.on?'巡航中':'已暂停'}</h3>
     <span>探测 ${watch.count} 次</span><div class="grow"></div>
@@ -372,7 +388,7 @@ export function radar({s,by,watch,auth,run}) {
     ${btn('probeRadar',icon('refresh-cw')+'立即探测','','tone0')}
     ${btn('watch',icon(watch.on?'pause':'play')+(watch.on?'暂停巡航':'开始巡航'),'','primary')}
     ${btn('addWatch',icon('plus')+'添加蹲守课','','tone5')}</div>
-    ${run?.active&&run?.live?`<div class="diagBar row">${chip(`实时秒抢进行中 · ${lastStep?`${by[lastStep.cid]?.name||lastStep.cid} · ${lastStep.phase}`:'正在提交 volunteer.do'}`,4)}<div class="grow"></div>${btn('command','去指挥室看日志','','tiny tone2')}${btn('stop','停止秒抢','','tiny bad')}</div>`:''}
+    ${run?.active&&run?.live?`<div class="diagBar row"><span id="radarLiveStatus" class="chip tone4">${e(radarLiveText({by,run}))}</span><div class="grow"></div>${btn('command','去指挥室看日志','','tiny tone2')}${btn('stop',run.stopping?'正在停止…':'停止秒抢','','tiny bad')}</div>`:''}
     </section>
     <div class="cols grow"><section class="panel stack"><h2>蹲守目标列表 (${s.radar.length} 门)</h2>
     <small>最近探测 ${e(watch.updated)} · ${a.connected?'直连教务 capacity.do，不占用提交锁':'当前未认证，仅对比本地快照'}</small>
@@ -425,6 +441,8 @@ export function settings({s,data,offset,all,auth,loginCredential}) {
       <div class="timingGrid">
         <label title="每门课启动新请求的间隔，之前的请求可以仍在等待响应">每课发包间隔（ms）<input type="number" required min="10" step="10" data-bind="requestIntervalMs" value="${s.requestIntervalMs}"></label>
         <label title="单个提交请求的完整等待时间，包含等待连接和接收响应">请求超时（秒）<input type="number" required step="0.1" min="0.1" data-bind="timeoutSec" value="${s.timeoutSec}"></label>
+        <label title="实操倒计时模式下，从批次开放时间前多少秒开始持续提交请求">开抢提前量（秒）<input type="number" required step="0.1" min="0" data-bind="preFireSec" value="${s.preFireSec}"></label>
+        <label title="同一批次的课程组首轮请求之间错开少量时间，避免所有请求同一瞬间发出">首轮错峰间隔（ms）<input type="number" required step="1" min="0" max="50" data-bind="staggerMs" value="${s.staggerMs}"></label>
         <label class="laterStart" title="优先课全部确认成功或用尽备选后，视为处理完">随后课启动 ${select('laterStartMode',laterStartOptions,s.laterStartMode)}</label>
         ${s.laterStartMode==='priority_or_delay'?`<label title="从该课可开抢时开始计时，优先课提前处理完也会立即启动">最多等待（秒）<input type="number" required step="0.1" min="0" data-bind="laterDelaySec" value="${s.laterDelaySec}"></label>`:''}
       </div>
