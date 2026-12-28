@@ -569,27 +569,6 @@ class AuthManager:
         }
 
 
-async def rehearse(ws: web.WebSocketResponse, groups: List[List[str]], courses: Dict[str, Any], delay: float):
-    """Dry-Run 离线彩排引擎（不向教务系统发送任何真实请求）。"""
-    started = time.monotonic()
-    for group in groups:
-        begin = time.monotonic()
-        for rank, cid in enumerate(group, 1):
-            course = courses[cid]
-            event = dict(type="step", group=group[0], cid=cid, rank=rank)
-            await ws.send_json(dict(event, phase="模拟入队"))
-            await asyncio.sleep(delay)
-            full = course.get("is_full") or float(course.get("selected") or 0) >= float(course.get("capacity") or 0)
-            phase = ("满员，切换备选" if rank < len(group) else "模拟未中") if full else "模拟确认"
-            await ws.send_json(dict(event, phase=phase, ms=round((time.monotonic() - begin) * 1000)))
-            if not full:
-                break
-    await ws.send_json(dict(type="done", ms=round((time.monotonic() - started) * 1000)))
-
-
-
-
-
 def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path: Path = CURL_FILE) -> web.Application:
     app = web.Application(middlewares=[local_only], client_max_size=2**20)
     auth_mgr = AuthManager(curl_path=curl_path)
@@ -1020,12 +999,7 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                     if not all(isinstance(g, list) and 1 <= len(g) <= 3 and all(i in courses for i in g) for g in groups):
                         raise ValueError
 
-                    if mtype == "rehearse":
-                        if payload.get("dry_run") is not True:
-                            raise ValueError
-                        delay = min(2.0, max(0.05, float(payload.get("delay", 350)) / 1000.0))
-                        task = asyncio.create_task(rehearse(ws, groups, courses, delay))
-                    elif mtype == "snatch":
+                    if mtype == "snatch":
                         if payload.get("confirm_live") is not True:
                             raise ValueError("缺少实操二次确认标志")
                         if is_live_snatch_running():

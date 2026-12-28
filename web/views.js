@@ -255,7 +255,7 @@ export function planner(ctx) {
       <div class="scroll grow" id="queueList">${queue(ctx)}</div></aside>
     <footer><div class="row">${btn('review',`${icon('calendar-check')} 早八 ${summary.early} 天 · 空闲 ${summary.half} 半天 · ${problems.length?`${problems.length} 项冲突待核`:bad.length?`备选 ${bad.length} 项待核`:'零冲突 ✓'}`,'',problems.length||bad.length?'bad':'tone0','点击查看冲突与备选链明细')}</div>
       ${btn('smart',icon('sparkles')+'智能排课','','primary fab')}
-      ${split('command','进入抢课指挥室',btn('runDiag','网络全面自检')+btn('dry','Dry-Run 彩排'))}
+      ${btn('command',icon('radio')+'进入抢课指挥室','','primary')}
     </footer></div>`
 }
 
@@ -310,7 +310,7 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
   const clockLabel=a.clock_synced
     ? `服务器偏差 ${(a.server_offset_ms/1000).toFixed(3)}s · RTT ${a.rtt_ms??'-'}ms`
     : '未对时 · 点击「校准时间」对齐教务服务器时钟'
-  const modeTag=run.active?(run.live?chip('实操运行中 · LIVE',4):chip('Dry-Run 彩排中',1)):chip('实操 & 彩排双模就绪',0)
+  const modeTag=run.active?chip('实操运行中 · LIVE',4):chip('实操待命',0)
   const engChip=`全量并发 · 每课 ${s.requestIntervalMs}ms · 超时 ${s.timeoutSec}s`
   return `<div class="page commandPage stack pageEnter"><section class="panel stack countdown">
     <div class="row">
@@ -322,14 +322,11 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
       ${btn('refreshCdp',icon('key-round')+'自动抓 Token','','tone0')}
     </div>
     <div class="row"><strong id="countdown"></strong><div class="grow"></div>
-      ${btn('dry',icon('flask-conical')+'Dry-Run 彩排','','tone0')}
       ${split(
         run.active?'stop':'liveArm',
         run.active?(icon('square')+'停止当前任务'):(icon('rocket')+'实操倒计时待命'),
         btn('liveNow','⚡ 立即实操开抢','','bad')+
         btn('liveGeneral','实操仅提交通选预选')+
-        btn('arm','Dry-Run 倒计时彩排')+
-        btn('generalRun','Dry-Run 仅通选彩排')+
         btn('stop','停止任务')
       )}
     </div>
@@ -344,18 +341,18 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
     </div>
     ${diag?.checks?`<div class="diagBar row">${chip(`最近自检 ${e(diag.checked_at)} · ${diag.all_ok?'6/6 全部绿灯 ✓':'存在待处理项'}`,diag.all_ok?0:1)}<div class="grow"></div>${btn('showDiag','查看 6 项明细','','tiny tone2')}</div>`:''}
   </section>
-    <div class="cols grow"><section class="panel scroll"><h2>实时队列执行监控 ${chip(run.live?'独立提交 · 官方核验':'Dry-Run 彩排',run.live?0:2)}</h2>
+    <div class="cols grow"><section class="panel scroll"><h2>实时队列执行监控 ${chip(run.live?'独立提交 · 官方核验':'实操队列',run.live?0:2)}</h2>
     <table><thead><tr><th>#</th><th>课程 / 老师</th><th>教学班</th><th>类型</th><th>状态</th><th>尝试</th><th>耗时</th></tr></thead>
     <tbody>${rows.map((g,i)=>{
       const step=run.steps[g[0]],c=by[step?.cid||g[0]]
       if(!c)return ''
       const isSkipped=!step && s.fixed.some(fid=>by[fid]?.key===c.key)
       const stText=step?`P${step.rank} ${step.phase}`:(isSkipped?'已选跳过':'排队待命')
-      const stTone=!step?(isSkipped?0:2):(step.phase?.includes('成功')||step.phase==='模拟确认')?0:(step.phase?.includes('未中')||step.phase?.includes('满员')||step.phase?.includes('失败')||step.phase?.includes('未开放')||step.phase?.includes('未落袋')||step.phase?.includes('429'))?4:(step.phase?.includes('已入队'))?2:1
+      const stTone=!step?(isSkipped?0:2):(step.phase?.includes('成功'))?0:(step.phase?.includes('未中')||step.phase?.includes('满员')||step.phase?.includes('失败')||step.phase?.includes('未开放')||step.phase?.includes('未落袋')||step.phase?.includes('429'))?4:(step.phase?.includes('已入队'))?2:1
       return `<tr><td>${i+1}</td><td>${e(c.name)}<small>${e(c.teacher)}${c.batch_type==='01'?` · 志愿 ${s.wishes[c.id]||1}`:''}</small></td>
       <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(stText,stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
     }).join('')}</tbody></table></section>
-    <div class="stack"><section class="panel stack grow"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」体检，或选择「Dry-Run 彩排」/「实操倒计时待命」'}</div></section>
+    <div class="stack"><section class="panel stack grow"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」查看连接状态，或选择「实操倒计时待命」'}</div></section>
     <section class="panel stack verify"><h2>官方课表终验 (courseResult.do)</h2><h3>已核验落袋 ${s.fixed.length} 门</h3>
     <div class="flow">${s.fixed.map(id=>chip(e(by[id]?.name||id))).join('')||'<small>尚未同步官方已选</small>'}</div>
     <div class="flow">${btn('syncSelected',icon('cloud-download')+'云端拉取官方已选','','primary')}${btn('miss','未中课程转捡漏','','outline')}</div></section></div>

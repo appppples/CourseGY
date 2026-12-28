@@ -302,7 +302,7 @@ class WorkbenchTests(AioHTTPTestCase):
             self.assertFalse(body2["ok"])
             self.assertFalse(body2["clock_synced"])
 
-    async def test_state_and_merged_extra_rehearsal(self):
+    async def test_state_and_merged_extra_course(self):
         headers = self._headers()
         state = {
             "version": 1, "active": 0,
@@ -315,13 +315,11 @@ class WorkbenchTests(AioHTTPTestCase):
         self.assertEqual((await self.client.put("/api/state", json=state, headers={"Origin": "https://example.org"})).status, 403)
         self.assertEqual(await (await self.client.get("/api/state")).json(), state)
 
-        # P1 #8: 合并目录 s.extra 中的班号 999 可正常参与彩排
+        # The removed workbench rehearsal protocol must not start a simulation.
         async with self.client.ws_connect("/ws") as ws:
             await ws.send_json({"type": "rehearse", "groups": [["999"]], "dry_run": True, "delay": 50})
-            ev1 = await ws.receive_json(timeout=2)
-            ev2 = await ws.receive_json(timeout=2)
-            ev3 = await ws.receive_json(timeout=2)
-            self.assertEqual([ev1["phase"], ev2["phase"], ev3["type"]], ["模拟入队", "模拟确认", "done"])
+            response = await ws.receive_json(timeout=2)
+            self.assertEqual(response["type"], "error")
 
     async def test_state_v2_persists_new_submission_settings(self):
         state = {
@@ -335,21 +333,11 @@ class WorkbenchTests(AioHTTPTestCase):
         self.assertEqual(await (await self.client.get("/api/state")).json(), state)
         self.assertEqual(json.loads(self.state_path.read_text("utf-8")), state)
 
-    async def test_rehearsal(self):
+    async def test_removed_workbench_rehearsal_protocol(self):
         async with self.client.ws_connect("/ws") as ws:
-            msg = {"type": "rehearse", "groups": [["1", "2"]], "dry_run": False, "delay": 50}
-            await ws.send_json(msg)
+            await ws.send_json({"type": "rehearse", "groups": [["1"]], "dry_run": True})
             self.assertEqual((await ws.receive_json(timeout=2))["type"], "error")
-            await ws.send_json(dict(msg, dry_run=True))
-            events = [await ws.receive_json(timeout=2) for _ in range(5)]
-            self.assertEqual([m.get("phase") for m in events], ["模拟入队", "满员，切换备选", "模拟入队", "模拟确认", None])
-            self.assertEqual(events[3]["rank"], 2)
-            self.assertEqual(events[4]["type"], "done")
-            await ws.send_json(dict(msg, dry_run=True, delay=1000))
-            await ws.receive_json(timeout=2)
-            await ws.send_json({"type": "stop"})
-            self.assertEqual((await ws.receive_json(timeout=2))["type"], "stopped")
-            # Real live snatch must reject without explicit confirm_live=True
+            # Live snatch still rejects without explicit confirm_live=True.
             await ws.send_json({"type": "snatch", "groups": [["1"]], "confirm_live": False})
             self.assertEqual((await ws.receive_json(timeout=2))["type"], "error")
 

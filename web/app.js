@@ -8,7 +8,7 @@ const $=selector=>document.querySelector(selector), dialog=$('dialog')
 const ui={q:'',tab:0,cell:'',expanded:new Set(),safe:false,open:false,star:false,
   sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null,addTo:'priority',nature:'all'}
 const watch={on:false,count:0,updated:''}
-const newRun=()=>({active:false,live:false,armed:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
+const newRun=()=>({active:false,live:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
 let auth={connected:false,source:'none',cdp_open:false,clock_synced:false,server_offset_ms:0,rtt_ms:null}
 let loginCredential={configured:false,username:''}
@@ -156,7 +156,6 @@ function tick() {
   const ms=Math.max(0,parsedMs-Date.now()-eff)
   if($('#countdown'))$('#countdown').textContent=[Math.floor(ms/3600000),Math.floor(ms/60000)%60,Math.floor(ms/1000)%60]
     .map(n=>String(n).padStart(2,'0')).join(':')+'.'+String(ms%1000).padStart(3,'0')
-  if(run.armed && !run.live && ms===0) {run.armed=false;sendRehearse()}
 }
 
 function connect() {
@@ -164,7 +163,7 @@ function connect() {
   ws.onopen=()=>{shell(context());icons();tick()}
   ws.onclose=()=>{
     if(run.active)run.log.unshift('WebSocket 连接断开，任务已停止')
-    run.active=run.armed=false
+    run.active=false
     render()
     setTimeout(connect,2500)
   }
@@ -221,10 +220,10 @@ function connect() {
       }
       run.log.unshift(`${time()}  官方已选已更新，共 ${m.class_ids?.length||0} 门`)
     } else {
-      run.active=run.armed=false
+      run.active=false
       if(m.overload_count!=null) run.overloadCount=m.overload_count
       if(m.rate_limit_count!=null) run.rateLimitCount=m.rate_limit_count
-      run.log.unshift(`${time()}  `+(m.type==='done'?`${m.live?`实操结束 · 成功 ${m.success_count||0} 组 · 未中 ${m.failed_count||0} 组`:'彩排结束'} · ${m.ms} ms`:m.message||'任务已停止'))
+      run.log.unshift(`${time()}  `+(m.type==='done'?`实操结束 · 成功 ${m.success_count||0} 组 · 未中 ${m.failed_count||0} 组 · ${m.ms} ms`:m.message||'任务已停止'))
       if(m.type==='error') notify(m.message||'执行出错')
       // 若捡漏自动秒抢队列中仍有待抢课程，顺序依次提交下一门（绝不丢失同轮多门放余量）
       if(m.type==='done' && autoSnatchQueue.length && watch.on && s.autoSnatch && auth.connected && online()) {
@@ -244,11 +243,6 @@ function connect() {
     run.log.splice(160)
     if(page===1||page===2)render()
   }
-}
-
-function sendRehearse() {
-  if(!online()){run.active=false;return notify('本地服务离线')}
-  ws.send(JSON.stringify({type:'rehearse',dry_run:true,groups:run.groups,delay:s.delay}))
 }
 
 function prepareGroups(mode) {
@@ -271,29 +265,6 @@ function findBackupConflicts(groups) {
     }
   }
   return bad
-}
-
-function startDry(mode) {
-  if(run.active)return notify('已有任务正在运行')
-  if(!online())return notify('本地服务离线')
-  let groups=prepareGroups(mode)
-  if(!groups)return
-  const badBackups=findBackupConflicts(groups)
-  const chosen=[...fixed()]
-  groups=groups.map(g=>{
-    const keep=g.filter(id=>!issues([...list().filter(c=>c.key!==by[id].key),by[id]]).length &&
-      !chosen.some(c=>c.key!==by[id].key&&conflict(c,by[id])))
-    chosen.push(...keep.map(i=>by[i]))
-    return keep
-  }).filter(g=>g.length)
-  run={...newRun(),groups,active:true,live:false,armed:mode==='arm'}
-  if(badBackups.length) {
-    run.log.push(`${time()}  ⚠ 彩排已自动跳过 ${badBackups.length} 个存在冲突的备选班：${badBackups.map(x=>x.c.name+'('+x.c.teacher+')').join('、')}`)
-  }
-  run.log.push(time()+(run.armed?'  倒计时待命 · Dry-Run 彩排':'  开始 Dry-Run 彩排'))
-  if(!run.armed)sendRehearse()
-  page=1
-  render()
 }
 
 function askConfirmLive(mode,singleId=null) {
@@ -346,7 +317,7 @@ function askConfirmLive(mode,singleId=null) {
 function executeLive({mode,groups,beginTime,leakMode=false,stayOnPage=false}) {
   const modeMap={liveArm:'live_arm',liveNow:'live_now',liveGeneral:'live_general',liveSingle:'live_single'}
   const effBegin=beginTime??targetBatchFor(groups)?.begin_time??''
-  run={...newRun(),groups,active:true,live:true,armed:mode==='liveArm'}
+  run={...newRun(),groups,active:true,live:true}
   run.log.push(`${time()}  [LIVE] 启动真实抢课引擎 (${modeMap[mode]}${mode==='liveArm'&&effBegin?' · 目标 '+effBegin:''})`)
   ws.send(JSON.stringify({
     type:'snatch',
@@ -1070,14 +1041,13 @@ document.addEventListener('click',async ev=>{
       case 'applySmart':
         s.active=s.plans.push({name:'智能方案 '+(s.plans.length+1),groups:solutions.top[id].groups,later:[]})-1
         break
-      case 'dry':case 'arm':case 'generalRun':return startDry(act)
       case 'liveArm':case 'liveNow':case 'liveGeneral':return askConfirmLive(act)
       case 'snatchOne':return askConfirmLive('liveSingle',id)
       case 'confirmLive':
         dialog.close()
         if(window.__pendingLive){const pending=window.__pendingLive;window.__pendingLive=null;executeLive(pending)}
         return
-      case 'stop':autoSnatchQueue=[];if(online())ws.send(JSON.stringify({type:'stop'}));run.armed=false;return
+      case 'stop':autoSnatchQueue=[];if(online())ws.send(JSON.stringify({type:'stop'}));return
       case 'miss':{
         const missed=Object.values(run.steps)
           .filter(m=>m?.cid && by[m.cid] && m.phase && !m.phase.includes('成功') && m.phase!=='模拟确认' && m.phase!=='已选跳过')
@@ -1170,7 +1140,6 @@ document.addEventListener('change',async({target:t})=>{
   }
   if(k==='sound'&&v)enableSound()
   if(k.startsWith('wish:'))s.wishes[k.slice(5)]=+v
-  else if(k==='delay')s.delay=Math.min(2000,Math.max(50,+v))
   else if(['active','interval','cdpPort'].includes(k)) s[k]=Math.max(0,parseInt(v,10)||0)
   else if(['requestIntervalMs','timeoutSec','laterDelaySec'].includes(k)) {
     if(!t.validity.valid){render();return notify('请输入有效的提交参数')}

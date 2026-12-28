@@ -86,8 +86,8 @@ async function test(){
     await click('returnSmart')
     await click('close')
     await click('command')
-    await click('dry')
-    await page.waitForFunction(()=>document.querySelector('.log')?.innerText.includes('彩排结束'),null,{timeout:10000})
+    assert.equal(await page.locator('[data-act="dry"],[data-act="rehearse"]').count(),0)
+    assert.ok(!(await page.locator('.commandPage').innerText()).includes('Dry-Run'))
     await snap('command')
     await click('nav',2)
     // 动态挑选当前目录中的课程加入雷达，不硬编码班号
