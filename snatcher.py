@@ -341,6 +341,10 @@ class JnuSnatcher:
         self._last_cdp_refresh = 0.0
         self.consec_5xx = 0
         self.overload_count = 0
+        self.synced_auth_path = os.environ.get(
+            "COURSEGY_AUTH_FILE", os.path.expanduser("~/.coursegy/auth.json")
+        )
+        self.synced_auth_mtime = 0.0
 
     def is_gate_opened(self, batch_code: str) -> bool:
         return bool(self.gate_opened_by_batch.get(batch_code, False))
@@ -353,6 +357,31 @@ class JnuSnatcher:
 
     def _headers_for(self, batch_type: str = "02") -> Dict[str, str]:
         return self.auth.build_headers(batch_type)
+
+    async def try_load_synced_auth(self) -> bool:
+        """在远端运行时热加载本机通过 SSH 推送的新凭证。"""
+        try:
+            mtime = os.path.getmtime(self.synced_auth_path)
+        except OSError:
+            return False
+        if mtime <= self.synced_auth_mtime:
+            return False
+        from jnu_auth import load_auth_file
+        new_auth = load_auth_file(self.synced_auth_path)
+        if not new_auth:
+            return False
+        stu = await asyncio.to_thread(verify_and_fetch_student, new_auth, self.auth.student_code)
+        if not stu:
+            logger.warning("Synced auth file failed verification")
+            self.synced_auth_mtime = mtime
+            return False
+        self.auth = new_auth
+        self.student_data = stu
+        self.auth_dead = False
+        self.synced_auth_mtime = mtime
+        logger.info("Hot loaded SSH-synced auth token")
+        console.print("[bold green][+] 已热加载 SSH 同步的最新登录态[/]")
+        return True
 
     async def try_hot_refresh_auth(self) -> bool:
         """收到 302/登录页时，自动尝试从 CDP 浏览器重新抓取最新 Cookie & Token。"""
@@ -380,6 +409,7 @@ class JnuSnatcher:
         timeout: float = 5.0,
         allow_refresh: bool = True,
     ) -> bool:
+        await self.try_load_synced_auth()
         url = f"{BASE_URL}/student/{self.auth.student_code}.do?timestamp={int(time.time() * 1000)}"
         try:
             async with session.get(

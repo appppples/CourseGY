@@ -211,6 +211,9 @@ article .chip{font-size:11px;padding:3px 5px;flex:none}
 .advBox{background:var(--soft);border-radius:14px;padding:8px 12px;font-size:13px}
 .advBox summary{justify-content:flex-start;padding:2px 0;font-weight:600}
 .diagBar{background:var(--soft);border-radius:14px;padding:6px 12px}
+.remoteStatusGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.remoteStatusItem{background:var(--soft);border-radius:14px;padding:12px;min-height:86px}
+.remoteStatusItem small{display:block;min-height:20px;margin:8px 0;color:var(--sub);overflow-wrap:anywhere}
 .groupName svg:first-child{color:var(--sub);width:14px}
 .number{display:grid;place-items:center;border-radius:6px;width:26px;height:26px;flex:none;font-size:12px;
   color:var(--queueAccent);background:color-mix(in srgb,var(--queueTint) 65%,var(--paper))}
@@ -310,7 +313,8 @@ footer .split section{bottom:calc(100% + 6px);top:auto}
 /* Subpages */
 .page{padding:18px;min-width:860px;min-height:100%}
 .commandPage .cols{min-height:360px}
-.commandPage .log{min-height:140px}
+.commandPage .logPanel{height:clamp(320px,52vh,520px);flex:none}
+.commandPage .logPanel>.log{min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .panel{background:var(--paper);padding:24px;border-radius:24px;min-width:0;min-height:0;
   transition:background-color .25s var(--ease-emph),box-shadow .2s var(--ease-emph)}
 .cols{display:grid;grid-template-columns:minmax(0,65fr) minmax(0,35fr);gap:14px}

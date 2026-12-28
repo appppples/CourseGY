@@ -9,9 +9,12 @@ const ui={q:'',tab:0,cell:'',expanded:new Set(),safe:false,open:false,star:false
   sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null,addTo:'priority',nature:'all'}
 const watch={on:false,count:0,updated:''}
 const newRun=()=>({active:false,live:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
+const remoteRunning=status=>['syncing','starting','running','offline','stopping'].includes(status)
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
 let auth={connected:false,source:'none',cdp_open:false,clock_synced:false,server_offset_ms:0,rtt_ms:null}
 let loginCredential={configured:false,username:''}
+let remoteConfig={enabled:false,servers:[]}
+let localRunDone=false,remoteRunNodes={},stopPending=false,stopSummary=null
 let diag=null
 let previewId=null, previewTimer=null
 let autoSnatchQueue=[]
@@ -53,8 +56,12 @@ const activeQueueGroups=()=>{
   return gs
 }
 const online=()=>ws?.readyState===1
+const syncRunActive=()=>{
+  run.active=stopPending||!localRunDone||(!stopSummary&&Object.values(remoteRunNodes).some(node=>remoteRunning(node.status)))
+}
 const context=()=>({s,data,all,by,page,ui,list:list(),plan:plan(),run,online:online(),offset,batch:batch(),
-  batches:mergedBatches(),targetBatch:targetBatchFor(run.groups||activeQueueGroups()),watch,auth,diag,loginCredential})
+  batches:mergedBatches(),targetBatch:targetBatchFor(run.groups||activeQueueGroups()),watch,auth,diag,loginCredential,
+  remoteConfig,remoteRunNodes,stopPending,stopSummary})
 const toggle=(a,k)=>a.includes(k)?a.filter(x=>x!==k):[...a,k]
 const icons=()=>window.lucide?.createIcons()
 const effectiveOffsetMs=()=>auth?.clock_synced?(offset+(auth.server_offset_ms||0)):offset
@@ -205,6 +212,80 @@ function connect() {
       }
       return
     }
+    if(m.type==='remote_status') {
+      if(m.node) {
+        remoteRunNodes[m.node_id||m.node]={
+          id:m.node_id||m.node,
+          name:m.node,
+          status:m.status||'unknown',
+          message:m.message||'',
+          attempt:m.attempt||0,
+          updated_at:m.updated_at||Date.now()/1000,
+        }
+        syncRunActive()
+        run.log.unshift(`${time()}  [${m.node}] ${m.status||'状态'}${m.message?' · '+m.message:''}`)
+      }
+      else if(m.message)run.log.unshift(`${time()}  ${m.message}`)
+      run.log.splice(160)
+      if(page===1||page===2)render()
+      return
+    }
+    if(m.type==='stop_started') {
+      stopPending=true
+      stopSummary=null
+      run.log.unshift(`${time()}  正在等待本机和 ${m.nodes?.length||0} 台远端服务器确认停止`)
+      syncRunActive()
+      if(page===1||page===2)render()
+      return
+    }
+    if(m.type==='stop_summary') {
+      stopPending=false
+      stopSummary=m
+      for(const item of Object.values(m.nodes||{})) {
+        remoteRunNodes[item.node_id||item.node]={
+          id:item.node_id||item.node,
+          name:item.node,
+          status:item.status||'unknown',
+          message:item.message||'',
+          attempt:item.attempt||0,
+          updated_at:item.updated_at||Date.now()/1000,
+        }
+      }
+      const failed=Object.values(m.nodes||{}).filter(item=>['error','offline','timeout'].includes(item.status)).length
+      run.log.unshift(`${time()}  停止汇总：${failed?`${failed} 台远端服务器未确认`:'本机和远端服务器均已结束'}`)
+      syncRunActive()
+      if(page===1||page===2)render()
+      return
+    }
+    if(m.type==='stop_retry_started') {
+      run.log.unshift(`${time()}  [${m.node_id}] 已开始重试停止`)
+      if(page===1||page===2)render()
+      return
+    }
+    if(m.type==='remote_sync') {
+      const retry=m.complete?`同步${m.ok?'成功':'最终失败'}`:`第 ${m.attempt||'?'} 次尝试${m.ok?'成功':'失败'}`
+      run.log.unshift(`${time()}  [凭证同步] ${m.name} ${retry}${m.detail?` · ${m.detail}`:''}`)
+      run.log.splice(160)
+      if(page===1||page===2)render()
+      if(m.complete&&!m.ok)notify(`${m.name} 凭证同步失败，已完成重试`)
+      return
+    }
+    if(m.type==='remote_event') {
+      const ev=m.event||{}
+      if(ev.type==='step') {
+        run.log.unshift(`${time()}  [${m.node}] ${ev.cid||''} P${ev.rank||''} ${ev.phase||''}${ev.detail?' · '+ev.detail:''}`)
+        if(ev.phase==='实操成功')notify(`${m.node} 已由官方课表确认选中 ${ev.cid||''}`)
+      } else if(ev.type==='log')run.log.unshift(`${time()}  [${m.node}] ${ev.text||''}`)
+      else if(ev.type==='verified') {
+        const ids=(ev.class_ids||[]).filter(id=>by[id])
+        if(ids.length){s.fixed=unique([...s.fixed,...ids]);save()}
+        run.log.unshift(`${time()}  [${m.node}] 官方课表确认已选 ${ids.length} 门`)
+      } else if(ev.type==='done')run.log.unshift(`${time()}  [${m.node}] 远端任务结束 · 成功 ${ev.success_count||0} 组`)
+      else if(ev.type==='error')run.log.unshift(`${time()}  [${m.node}] 远端任务错误 · ${ev.message||''}`)
+      run.log.splice(160)
+      if(page===1||page===2)render()
+      return
+    }
     if(m.type==='step') {
       run.steps[m.group]=m
       if(m.overload_count!=null) run.overloadCount=m.overload_count
@@ -220,7 +301,9 @@ function connect() {
       }
       run.log.unshift(`${time()}  官方已选已更新，共 ${m.class_ids?.length||0} 门`)
     } else {
-      run.active=false
+      if(m.type==='stopped')stopPending=false
+      localRunDone=true
+      syncRunActive()
       if(m.overload_count!=null) run.overloadCount=m.overload_count
       if(m.rate_limit_count!=null) run.rateLimitCount=m.rate_limit_count
       run.log.unshift(`${time()}  `+(m.type==='done'?`实操结束 · 成功 ${m.success_count||0} 组 · 未中 ${m.failed_count||0} 组 · ${m.ms} ms`:m.message||'任务已停止'))
@@ -318,6 +401,14 @@ function executeLive({mode,groups,beginTime,leakMode=false,stayOnPage=false}) {
   const modeMap={liveArm:'live_arm',liveNow:'live_now',liveGeneral:'live_general',liveSingle:'live_single'}
   const effBegin=beginTime??targetBatchFor(groups)?.begin_time??''
   run={...newRun(),groups,active:true,live:true}
+  localRunDone=false
+  stopPending=false
+  stopSummary=null
+  remoteRunNodes={}
+  if(remoteConfig.enabled)for(const node of remoteConfig.servers.filter(x=>x.enabled)) {
+    const id=node.id||node.name||node.host
+    remoteRunNodes[id]={id,name:node.name||node.host,status:'starting',message:'',attempt:0,updated_at:Date.now()/1000}
+  }
   run.log.push(`${time()}  [LIVE] 启动真实抢课引擎 (${modeMap[mode]}${mode==='liveArm'&&effBegin?' · 目标 '+effBegin:''})`)
   ws.send(JSON.stringify({
     type:'snatch',
@@ -888,6 +979,29 @@ document.addEventListener('click',async ev=>{
         commit()
         return notify('已删除保存的账号密码，并关闭自动填充')
       }
+      case 'remoteAdd':{
+        remoteConfig.servers.push({id:crypto.randomUUID(),name:'新服务器',host:'',user:'codex',port:22,auth_type:'key',key_path:'',enabled:true})
+        return render()
+      }
+      case 'remoteRemove':{
+        remoteConfig.servers.splice(+id,1)
+        return render()
+      }
+      case 'remoteSave':{
+        remoteConfig.servers=remoteConfig.servers.map((_,i)=>remoteNodeFromForm(i))
+        await saveRemoteSecrets()
+        remoteConfig=await api('remote',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(remoteConfig)})
+        render()
+        return notify('多服务器设置已保存')
+      }
+      case 'remoteTest':{
+        remoteConfig.servers[+id]=remoteNodeFromForm(+id)
+        try {
+          await saveRemoteSecrets()
+          const result=await postApi('remote/test',{server:remoteConfig.servers[+id]})
+          return notify(result.ok?'SSH 连接成功':`SSH 测试失败：${result.detail||result.error||'未知错误'}`)
+        } catch(error) {return notify(`SSH 测试失败：${error.message}`)}
+      }
       case 'bringFront':{
         const res=await postApi('auth/bring-front',{cdp_port:+(s.cdpPort||9222)})
         dialog.close()
@@ -1047,7 +1161,14 @@ document.addEventListener('click',async ev=>{
         dialog.close()
         if(window.__pendingLive){const pending=window.__pendingLive;window.__pendingLive=null;executeLive(pending)}
         return
-      case 'stop':autoSnatchQueue=[];if(online())ws.send(JSON.stringify({type:'stop'}));return
+      case 'retryStop':if(online())ws.send(JSON.stringify({type:'retry_stop',node_id:id}));return
+      case 'stop':
+        autoSnatchQueue=[]
+        stopPending=true
+        syncRunActive()
+        if(online())ws.send(JSON.stringify({type:'stop'}))
+        render()
+        return
       case 'miss':{
         const missed=Object.values(run.steps)
           .filter(m=>m?.cid && by[m.cid] && m.phase && !m.phase.includes('成功') && m.phase!=='模拟确认' && m.phase!=='已选跳过')
@@ -1119,6 +1240,18 @@ document.addEventListener('input',({target:t})=>{
 })
 document.addEventListener('change',async({target:t})=>{
   const {bind:k,weight}=t.dataset,v=t.type==='checkbox'?t.checked:t.value
+  if(t.dataset.remoteField) {
+    const node=remoteConfig.servers[+t.dataset.remoteIndex]
+    node[t.dataset.remoteField]=t.type==='checkbox'?t.checked:(t.dataset.remoteField==='port'?+v:v)
+    if(t.dataset.remoteField==='auth_type')render()
+    return
+  }
+  if(k==='remoteEnabled') {
+    remoteConfig.enabled=v
+    try {remoteConfig=await api('remote',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(remoteConfig)});render()}
+    catch(error){t.checked=!v;notify(`设置保存失败：${error.message}`)}
+    return
+  }
   if(weight!=null){options.weights[weight]=+v;rememberPreferences();return compute()}
   if(!k)return
   if(k==='sort'){ui.sort=v;return updateLibraryOnly()}
@@ -1149,6 +1282,23 @@ document.addEventListener('change',async({target:t})=>{
   if(k==='batch')ui.tab=3
   commit(k==='active')
 })
+function remoteNodeFromForm(index) {
+  const node={...remoteConfig.servers[index]}
+  document.querySelectorAll(`[data-remote-index="${index}"][data-remote-field]`).forEach(el=>{
+    const key=el.dataset.remoteField
+    node[key]=el.type==='checkbox'?el.checked:(key==='port'?+el.value:el.value.trim())
+  })
+  return node
+}
+async function saveRemoteSecrets() {
+  for(const input of document.querySelectorAll('[data-remote-secret]')) {
+    if(input.value) {
+      const node=remoteConfig.servers[+input.dataset.remoteSecret]
+      await postApi('remote/secret',{id:node.id,secret:input.value})
+      input.value=''
+    }
+  }
+}
 for(const event of ['mouseover','mouseout'])document.addEventListener(event,ev=>{
   const row=ev.target.closest('[data-hover]')
   if(row&&!row.contains(ev.relatedTarget))schedulePreview(event==='mouseover'?by[row.dataset.hover]:null)
@@ -1199,11 +1349,13 @@ dialog.addEventListener('close',()=>{document.body.append($('#toast'));if(!page)
 const dark=matchMedia('(prefers-color-scheme: dark)')
 dark.onchange=()=>render()
 async function init() {
-  const [catalog,stored,_clock,savedLogin]=await Promise.all([
+  const [catalog,stored,_clock,savedLogin,savedRemote]=await Promise.all([
     api('catalog'),api('state'),sync(),
-    api('auth/credentials').catch(()=>({configured:false,username:''}))
+    api('auth/credentials').catch(()=>({configured:false,username:''})),
+    api('remote').catch(()=>({enabled:false,servers:[]}))
   ])
   loginCredential=savedLogin
+  remoteConfig=savedRemote
   data=catalog
   watch.updated=data.updated
   s={...initial(),...stored,version:stored?(stored.version||1):2}

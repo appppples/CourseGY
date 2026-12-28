@@ -44,6 +44,11 @@ class _FakeReqResp:
 
 
 class BackendUnitTests(unittest.TestCase):
+    def test_remote_config_defaults_to_empty_local_settings(self):
+        with tempfile.TemporaryDirectory(dir=wb.ROOT) as td:
+            config = wb.read_remote_config(Path(td) / "remote_servers.json")
+        self.assertEqual(config, {"enabled": False, "servers": []})
+
     def test_saved_login_credentials_are_gated_by_state_switch(self):
         with tempfile.TemporaryDirectory(dir=wb.ROOT) as td:
             state_path = Path(td) / "state.json"
@@ -499,6 +504,130 @@ class WorkbenchTests(AioHTTPTestCase):
                 self.assertEqual((await ws1.receive_json(timeout=2))["type"], "stopped")
                 await ws2.send_json(message)
                 self.assertEqual((await ws2.receive_json(timeout=2))["text"], "running")
+
+    async def test_remote_stop_waits_for_summary_and_reports_node_state(self):
+        (self.root / "remote_servers.json").write_text(json.dumps({
+            "enabled": True,
+            "servers": [{
+                "id": "node-1", "name": "Node 1", "host": "127.0.0.1",
+                "user": "codex", "port": 22, "auth_type": "key",
+                "key_path": "ignored", "enabled": True,
+            }],
+        }), encoding="utf-8")
+        remote_stopped = False
+
+        async def slow_snatch(ws, auth_mgr, *args):
+            auth_mgr.auth = jnu_auth.AuthContext(cookie="c=1", token="t1", student_code="2025000001")
+            auth_mgr.student_data = {"code": "2025000001"}
+            await ws.send_json({"type": "log", "text": "running"})
+            await asyncio.Event().wait()
+
+        def fake_push_auth(*args, **kwargs):
+            return {"ok": True}
+
+        def fake_remote_start(*args, **kwargs):
+            return {"ok": True}
+
+        def fake_remote_stop(*args, **kwargs):
+            nonlocal remote_stopped
+            remote_stopped = True
+            return {"ok": True, "status": "stopping"}
+
+        def fake_remote_status(*args, **kwargs):
+            return {
+                "ok": True,
+                "state": {"status": "stopped" if remote_stopped else "running"},
+                "events": [],
+            }
+
+        with patch.object(wb, "run_live_snatch", slow_snatch), \
+             patch.object(wb.credential_sync, "push_auth", fake_push_auth), \
+             patch.object(wb.credential_sync, "remote_start", fake_remote_start), \
+             patch.object(wb.credential_sync, "remote_stop", fake_remote_stop), \
+             patch.object(wb.credential_sync, "remote_status", fake_remote_status):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({"type": "snatch", "confirm_live": True, "groups": [["1"]]})
+                while True:
+                    startup = await ws.receive_json(timeout=2)
+                    if startup["type"] == "log":
+                        self.assertEqual(startup["text"], "running")
+                        break
+                await ws.send_json({"type": "stop"})
+
+                received = []
+                while True:
+                    item = await ws.receive_json(timeout=3)
+                    received.append(item)
+                    if item["type"] == "stopped":
+                        break
+
+                summary = next(item for item in received if item["type"] == "stop_summary")
+                self.assertTrue(summary["complete"])
+                self.assertEqual(summary["nodes"]["node-1"]["status"], "stopped")
+                self.assertEqual(received[-1]["type"], "stopped")
+
+    async def test_remote_stop_retry_targets_only_failed_node(self):
+        (self.root / "remote_servers.json").write_text(json.dumps({
+            "enabled": True,
+            "servers": [{
+                "id": "node-1", "name": "Node 1", "host": "127.0.0.1",
+                "user": "codex", "port": 22, "auth_type": "key",
+                "key_path": "ignored", "enabled": True,
+            }],
+        }), encoding="utf-8")
+        remote_stop_calls = 0
+        remote_stopped = False
+
+        async def slow_snatch(ws, auth_mgr, *args):
+            auth_mgr.auth = jnu_auth.AuthContext(cookie="c=1", token="t1", student_code="2025000001")
+            auth_mgr.student_data = {"code": "2025000001"}
+            await ws.send_json({"type": "log", "text": "running"})
+            await asyncio.Event().wait()
+
+        def fake_remote_stop(*args, **kwargs):
+            nonlocal remote_stop_calls, remote_stopped
+            remote_stop_calls += 1
+            if remote_stop_calls >= 2:
+                remote_stopped = True
+            return {"ok": True, "status": "stopping"}
+
+        def fake_remote_status(*args, **kwargs):
+            return {
+                "ok": True,
+                "state": {"status": "stopped" if remote_stopped else "running"},
+                "events": [],
+            }
+
+        with patch.object(wb, "run_live_snatch", slow_snatch), \
+             patch.object(wb.credential_sync, "push_auth", return_value={"ok": True}), \
+             patch.object(wb.credential_sync, "remote_start", return_value={"ok": True}), \
+             patch.object(wb.credential_sync, "remote_stop", side_effect=fake_remote_stop), \
+             patch.object(wb.credential_sync, "remote_status", side_effect=fake_remote_status), \
+             patch.object(wb, "REMOTE_STOP_CONFIRM_TIMEOUT", 0.01):
+            async with self.client.ws_connect("/ws") as ws:
+                await ws.send_json({"type": "snatch", "confirm_live": True, "groups": [["1"]]})
+                while True:
+                    startup = await ws.receive_json(timeout=2)
+                    if startup["type"] == "log":
+                        break
+                await ws.send_json({"type": "stop"})
+
+                while True:
+                    item = await ws.receive_json(timeout=3)
+                    if item["type"] == "stop_summary":
+                        self.assertEqual(item["nodes"]["node-1"]["status"], "timeout")
+                        break
+                await ws.send_json({"type": "retry_stop", "node_id": "node-1"})
+                while True:
+                    ack = await ws.receive_json(timeout=2)
+                    if ack["type"] == "stop_retry_started":
+                        break
+                while True:
+                    item = await ws.receive_json(timeout=3)
+                    if item["type"] == "stop_summary":
+                        self.assertEqual(item["nodes"]["node-1"]["status"], "stopped")
+                        break
+                self.assertEqual(remote_stop_calls, 2)
 
     async def test_live_wrapper_reports_error_and_releases_mutex(self):
         async def failed_snatch(*args):
