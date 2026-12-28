@@ -37,6 +37,9 @@ test('settings show three submission inputs and the queue preserves independent 
   const html=settings({s,data:{browsers:[],updated:'test',campus:''},all:[],auth:{}})
   assert.match(html,/data-bind="useSavedLoginCredentials"/)
   assert.ok(!html.includes('id="loginPassword"'))
+  assert.match(html,/class="settingsList"/)
+  assert.equal((html.match(/class="settingsSection stack"/g)||[]).length,4)
+  assert.ok(!html.includes('class="tiles'))
   const timing=html.match(/<div class="timingGrid">([\s\S]*?)<\/div>/)[1]
   assert.equal((timing.match(/<input/g)||[]).length,3)
   assert.ok(!/hedge|windowSize|maxInflight|strictVerify|两波流/.test(html))

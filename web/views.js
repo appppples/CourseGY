@@ -7,7 +7,8 @@ export const btn=(act,text,id='',cls='',title='')=>`<button class="${cls}" data-
 export const tool=(act,name,title,id='')=>btn(act,icon(name),id,'tool',title)
 export const chip=(text,tone=0)=>`<span class="chip tone${tone}">${text}</span>`
 export const check=(key,text,on,disabled=false)=>`<label><input type="checkbox" data-bind="${key}" ${on?'checked':''} ${disabled?'disabled':''}>${text}</label>`
-export const select=(key,opts,val)=>`<select aria-label="${e(key)}" data-bind="${e(key)}">${opts.map(([v,t])=>`<option value="${e(v)}" ${String(v)===String(val)?'selected':''}>${e(t)}</option>`).join('')}</select>`
+export const select=(key,opts,val)=>`<select class="expressiveSelect" aria-label="${e(key)}" data-bind="${e(key)}"><button type="button"><selectedcontent></selectedcontent></button>${opts.map(([v,t])=>`<option value="${e(v)}" ${String(v)===String(val)?'selected':''}>${e(t)}</option>`).join('')}</select>`
+export const timingOptions=[['priority','优先抢'],['later','随后选']]
 export const split=(act,label,items)=>`<div class="split">${btn(act,label,'','primary')}<details><summary title="更多操作">${icon('chevron-down')}</summary><section>${items}</section></details></div>`
 
 const modes=['排课','指挥室','捡漏','设置']
@@ -52,12 +53,7 @@ export const sortOptions=[
 const seatLeft=c=>Math.max(0,(+c.capacity||0)-(+c.selected||0))
 const timeScore=c=>c.slots.length?Math.min(...c.slots.map(s=>s.day*100+s.start)):9999
 
-function compareCourses(a,b,sortKey,plan,s) {
-  const rankOf=c=>{
-    if(s.fixed.includes(c.id)) return 0
-    const g=plan.groups.find(x=>x.includes(c.id))
-    return g?1+g.indexOf(c.id):10
-  }
+function compareCourses(a,b,sortKey,s) {
   switch(sortKey) {
     case 'name':
       return a.name.localeCompare(b.name,'zh-CN') || a.teacher.localeCompare(b.teacher,'zh-CN')
@@ -70,8 +66,9 @@ function compareCourses(a,b,sortKey,plan,s) {
     case 'hot':
       return (+b.selected||0)-(+a.selected||0) || a.name.localeCompare(b.name,'zh-CN')
     default:
-      return rankOf(a)-rankOf(b) || Number(starred(b,s.stars))-Number(starred(a,s.stars)) ||
-        a.name.localeCompare(b.name,'zh-CN') || timeScore(a)-timeScore(b)
+      return Number(starred(b,s.stars))-Number(starred(a,s.stars)) ||
+        a.name.localeCompare(b.name,'zh-CN') || timeScore(a)-timeScore(b) ||
+        a.teacher.localeCompare(b.teacher,'zh-CN') || a.id.localeCompare(b.id)
   }
 }
 
@@ -111,7 +108,7 @@ export function library({s,all,ui,list,plan}) {
     if(ui.tab!==4&&blocked(c,s.banned))return false
     if(ui.star&&!starred(c,s.stars))return false
     if(ui.open&&(c.is_full||+c.selected>=+c.capacity))return false
-    if((ui.safe||ui.cell)&&(c.unknown||list.some(x=>conflict(c,x))))return false
+    if((ui.safe||ui.cell)&&(c.unknown||list.some(x=>x.key!==c.key&&conflict(c,x))))return false
     if(ui.cell&&!c.slots.some(t=>seq(t.end-t.start+1).some(i=>`${t.day}-${t.start+i}`===ui.cell)))return false
     const haystack=[c.name,c.teacher,c.id,c.key,c.short,c.time_place,s.notes[c.id]].join(' ').toLowerCase()
     return tokens.every(q=>haystack.includes(q))
@@ -124,14 +121,13 @@ export function library({s,all,ui,list,plan}) {
   }
   const bundles=[...map.values()]
   for(const b of bundles) {
-    b.items.sort((a,x)=>compareCourses(a,x,ui.sort,plan,s))
+    b.items.sort((a,x)=>compareCourses(a,x,ui.sort,s))
     b.maxLeft=Math.max(...b.items.map(seatLeft))
     b.maxSelected=Math.max(...b.items.map(x=>+x.selected||0))
     b.minTime=Math.min(...b.items.map(timeScore))
     b.starred=b.items.some(x=>starred(x,s.stars))
     b.fixedItem=b.items.find(x=>s.fixed.includes(x.id))
     b.planGroup=plan.groups.find(g=>b.items.some(x=>x.id===g[0]))
-    b.planRank=b.fixedItem?0:b.planGroup?1:2
   }
 
   bundles.sort((a,b)=>{
@@ -142,7 +138,7 @@ export function library({s,all,ui,list,plan}) {
       case 'time': return a.minTime-b.minTime || a.name.localeCompare(b.name,'zh-CN')
       case 'hot': return b.maxSelected-a.maxSelected || a.name.localeCompare(b.name,'zh-CN')
       default:
-        return a.planRank-b.planRank || Number(b.starred)-Number(a.starred) ||
+        return Number(b.starred)-Number(a.starred) ||
           a.name.localeCompare(b.name,'zh-CN')
     }
   })
@@ -151,7 +147,7 @@ export function library({s,all,ui,list,plan}) {
   if(!result.length) {
     rows=`<p class="empty">${ui.tab===4?'暂无已选课（可点上方云端同步拉取官方课表）':'没有符合条件的课程'}</p>`
   } else if(!ui.grouped) {
-    const flat=[...result].sort((a,b)=>compareCourses(a,b,ui.sort,plan,s))
+    const flat=[...result].sort((a,b)=>compareCourses(a,b,ui.sort,s))
     rows=flat.map(c=>renderClassRow(c,{s,list,plan},false)).join('')
   } else {
     rows=bundles.map(b=>{
@@ -178,30 +174,37 @@ export function library({s,all,ui,list,plan}) {
 }
 
 export function queue({plan,by,s,ui,list}) {
-  return plan.groups.map((g,i)=>{
-    const validIds=g.filter(id=>by[id])
-    if(!validIds.length)return ''
-    const c=by[validIds[0]],open=ui.expanded.has(c.key)
-    const isAlreadyFixed=s.fixed.some(fid=>by[fid]?.key===c.key)
-    const ranks=validIds.map((id,j)=>{
-      const item=by[id], warning=!isAlreadyFixed&&list.some(x=>x.key!==item.key&&conflict(x,item))
-      return `<div class="row rank" draggable="true" data-rank="${j}" data-hover="${id}">
-        ${btn('preview',`P${j+1} · ${e(item.teacher)} ${warning?'冲突':''}`,id,warning?'bad':'',item.time_place)}
-        ${item.batch_type==='01'?select('wish:'+id,[1,2,3].map(n=>[n,n+'志愿']),s.wishes[id]||1):''}
-        <div class="grow"></div>${tool('remove','x','移出队列',id)}</div>`
-    }).join('')
-    return `<section class="group tone${c.tone} ${open?'open':''}" draggable="true" data-group="${i}" data-key="${e(c.key)}">
-      <div class="groupBar">
-        ${btn('expand',`${icon('grip-vertical')}<b class="number">${String(i+1).padStart(2,'0')}</b>
-          <div class="grow"><strong>${e(c.name)} ${isAlreadyFixed?'<span class="chip tone0">已选跳过</span>':''}</strong><small>${validIds.map((id,j)=>`P${j+1} ${e(by[id].teacher)}`).join(' / ')}</small></div><span class="chev">${icon('chevron-down')}</span>`,c.key,'groupName')}
-        <div class="orderBtns">
-          ${i>0?tool('moveUp','chevron-up','上移优先级',String(i)):''}
-          ${i<plan.groups.length-1?tool('moveDown','chevron-down','下移优先级',String(i)):''}
+  const groups=plan.groups.map((g,i)=>({ids:g.filter(id=>by[id]),index:i})).filter(g=>g.ids.length)
+  return [['priority','优先抢','zap'],['later','随后选','clock']].map(([mode,title,symbol])=>{
+    const section=groups.filter(g=>plan.later.includes(by[g.ids[0]].key)===(mode==='later'))
+    const rows=section.map(({ids:validIds,index:i},position)=>{
+      const c=by[validIds[0]],open=ui.expanded.has(c.key)
+      const isAlreadyFixed=s.fixed.some(fid=>by[fid]?.key===c.key)
+      const ranks=validIds.map((id,j)=>{
+        const item=by[id], warning=!isAlreadyFixed&&list.some(x=>x.key!==item.key&&conflict(x,item))
+        return `<div class="row rank" draggable="true" data-rank="${j}" data-hover="${id}">
+          ${btn('preview',`P${j+1} · ${e(item.teacher)} ${warning?'冲突':''}`,id,warning?'bad':'',item.time_place)}
+          ${item.batch_type==='01'?select('wish:'+id,[1,2,3].map(n=>[n,n+'志愿']),s.wishes[id]||1):''}
+          <div class="grow"></div>${tool('remove','x','移出队列',id)}</div>`
+      }).join('')
+      return `<section class="group ${open?'open':''}" draggable="true" data-group="${i}" data-key="${e(c.key)}">
+        <div class="groupBar">
+          ${btn('expand',`${icon('grip-vertical')}<b class="number">${String(position+1).padStart(2,'0')}</b>
+            <div class="grow"><strong>${e(c.name)} ${isAlreadyFixed?'<span class="chip tone0">已选跳过</span>':''}</strong><small>${validIds.map((id,j)=>`P${j+1} ${e(by[id].teacher)}`).join(' / ')}</small></div><span class="chev">${icon('chevron-down')}</span>`,c.key,'groupName')}
+          <div class="orderBtns">
+            ${position>0?tool('moveUp','chevron-up','组内上移',`${i}:${section[position-1].index}`):''}
+            ${position<section.length-1?tool('moveDown','chevron-down','组内下移',`${i}:${section[position+1].index}`):''}
+          </div>
+          ${tool('removeCourse','trash-2','移出本地方案',validIds[0])}
         </div>
-      </div>
-      <div class="groupTiming">${select('start:'+c.key,[['priority','优先抢'],['later','随后选']],plan.later.includes(c.key)?'later':'priority')}</div>
-      <div class="rankWrap"><div class="rankInner">${ranks}</div></div></section>`
-  }).join('')||'<p class="empty">暂无首选课程</p>'
+        <div class="groupTiming">${select('start:'+c.key,timingOptions,plan.later.includes(c.key)?'later':'priority')}</div>
+        <div class="rankWrap"><div class="rankInner">${ranks}</div></div></section>`
+    }).join('')
+    return `<section class="queueSection" data-queue-section="${mode}" aria-labelledby="queue-${mode}">
+      <div class="queueSectionHead"><h3 id="queue-${mode}">${icon(symbol)}${title}</h3><span class="queueCount">${section.length} 门</span></div>
+      <div class="queueSectionBody">${rows||'<p class="queueEmpty">暂无课程</p>'}</div>
+    </section>`
+  }).join('')
 }
 
 export function planner(ctx) {
@@ -222,6 +225,7 @@ export function planner(ctx) {
         ${btn('toggleGroup',icon(ui.grouped?'layers':'list')+(ui.grouped?'按课整合':'平铺列表'),'','tiny '+(ui.grouped?'tone0':'tone5'),'切换按课程聚合/平铺显示')}
         ${ui.grouped?tool('toggleExpandAll',ui.expandAll===false?'chevrons-down-up':'chevrons-up-down','全部展开 / 折叠'):''}
       </div>
+      <label class="addDestination">${icon('list-plus')}<span>添加到</span>${select('addTo',timingOptions,ui.addTo||'priority')}</label>
       ${ui.cell?btn('clearCell',`周${days[+ui.cell.split('-')[0]]} 第${ui.cell.split('-')[1]}节 ×`,'','tone0'):''}
       <div class="scroll grow" id="library">${lib.rows}</div>
     </aside>
@@ -236,8 +240,8 @@ export function planner(ctx) {
       <small class="gridSubHint">提示：点击课表空白节次可反查该时段无冲突课程 · 悬停左侧列表可实时预览排课位置</small>
       <div id="hint" aria-live="polite"></div><div id="grid" class="grow"></div>
     </section>
-    <aside class="queue stack"><div class="row"><h2>抢课优先队列 (${plan.groups.length} 项)</h2><div class="grow"></div>${tool('review','list-checks','查看冲突明细')}</div>
-      <div class="scroll grow">${queue(ctx)}</div></aside>
+    <aside class="queue stack"><div class="row"><h2>抢课队列 (${plan.groups.length} 项)</h2><div class="grow"></div>${tool('review','list-checks','查看冲突明细')}</div>
+      <div class="scroll grow" id="queueList">${queue(ctx)}</div></aside>
     <footer><div class="row">${btn('review',`${icon('calendar-check')} 早八 ${summary.early} 天 · 空闲 ${summary.half} 半天 · ${problems.length?`${problems.length} 项冲突待核`:bad.length?`备选 ${bad.length} 项待核`:'零冲突 ✓'}`,'',problems.length||bad.length?'bad':'tone0','点击查看冲突与备选链明细')}</div>
       ${btn('smart',icon('sparkles')+'智能排课','','primary fab')}
       ${split('command','进入抢课指挥室',btn('runDiag','网络全面自检')+btn('dry','Dry-Run 彩排'))}
@@ -389,8 +393,8 @@ export function settings({s,data,offset,all,auth,loginCredential}) {
     ? `${a.source.toUpperCase()} 已连接 · ${a.student_name} (${a.token_preview})`
     : (a.cdp_open?'调试浏览器已开，待扫码登录':'未认证 · 请唤起浏览器或导入 cURL')
   return `<div class="page settings pageEnter">
-    <div class="tiles scroll">
-    <section class="panel stack">${head(0)}
+    <div class="settingsList">
+    <section class="settingsSection stack">${head(0)}
       ${check('useSavedLoginCredentials','使用工作台保存的账号密码',s.useSavedLoginCredentials===true)}
       <small>${s.useSavedLoginCredentials
         ? '已开启时，启动登录接力会在账号密码为空时填入 Windows 凭据管理器中的内容。'
@@ -408,7 +412,7 @@ export function settings({s,data,offset,all,auth,loginCredential}) {
         ${btn('openCurl',icon('terminal')+'粘贴 / 刷新 cURL','','tone2')}
       </div>
     </section>
-    <section class="panel stack">${head(1)}
+    <section class="settingsSection stack">${head(1)}
       <label>教务服务器偏差 ${chip(a.clock_synced?`${(a.server_offset_ms/1000).toFixed(3)}s (RTT ${a.rtt_ms??'-'}ms)`:`未对时`,a.clock_synced?0:1)}${btn('syncTime','校准时间','','tone3')}</label>
       <div class="timingGrid">
         <label title="每门课启动新请求的间隔，之前的请求可以仍在等待响应">每课发包间隔（ms）<input type="number" required min="10" step="10" data-bind="requestIntervalMs" value="${s.requestIntervalMs}"></label>
@@ -417,14 +421,14 @@ export function settings({s,data,offset,all,auth,loginCredential}) {
         ${s.laterStartMode==='priority_or_delay'?`<label title="从该课可开抢时开始计时，优先课提前处理完也会立即启动">最多等待（秒）<input type="number" required step="0.1" min="0" data-bind="laterDelaySec" value="${s.laterDelaySec}"></label>`:''}
       </div>
     </section>
-    <section class="panel stack">${head(2)}
+    <section class="settingsSection stack">${head(2)}
       ${check('protect','严禁脚本自动退课（强制保护，绝不调用退课接口）',true,true)}
       ${check('sessionGuard','全程自动保活 & 掉线无法恢复时自动置顶弹出浏览器',s.sessionGuard!==false)}
       <label>登录成功后调试浏览器 ${select('afterLoginBrowser',[['minimize','自动最小化到任务栏（推荐，保留CDP续签）'],['keep','保持打开不隐藏'],['close','自动关闭（仅靠HTTP保活）']],s.afterLoginBrowser||'minimize')}</label>
       <h3>已屏蔽教师</h3><div class="flow">${s.banned.map(t=>btn('unban',e(t)+' ×',t,'tone4')).join('')||'暂无'}</div>
       <div class="flow">${btn('syncSelected','云端同步官方已选','','tone0')}</div>
     </section>
-    <section class="panel stack">${head(3)}
+    <section class="settingsSection stack">${head(3)}
       <div class="row">
         <label class="grow">第一周周一<input type="date" data-bind="monday" value="${e(s.monday)}"></label>
         ${btn('periods',s.periods?'自定义节次 · 编辑':'核对节次时间','','tone2')}

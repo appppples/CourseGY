@@ -1,12 +1,12 @@
 import {prepare,conflict,issues,solve,unique,escape as e,periods,defaults,setPeriods,blocked} from './scheduler.js'
 import {timetable,ghostMarkup} from './timetable.js'
 import {calendar,download,png} from './exporter.js'
-import {shell,planner,library,smart,command,radar,settings,results,diagList,tool,btn,chip} from './views.js'
+import {shell,planner,library,smart,command,radar,settings,results,diagList,tool,btn,chip,select,icon,timingOptions} from './views.js'
 import {snatchDefaults,migrateSnatchSettings,snatchOptions,laterStartDescription} from './snatch.js'
 
 const $=selector=>document.querySelector(selector), dialog=$('dialog')
 const ui={q:'',tab:0,cell:'',expanded:new Set(),safe:false,open:false,star:false,
-  sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null}
+  sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null,addTo:'priority'}
 const watch={on:false,count:0,updated:''}
 const newRun=()=>({active:false,live:false,armed:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
@@ -428,6 +428,15 @@ function validate(p) {
 }
 function render(animatePage=false) {
   const scrolls=[...document.querySelectorAll('main .scroll')].map(el=>el.scrollTop)
+  const libraryBox=$('#library')?.getBoundingClientRect()
+  const anchor=libraryBox&&[...document.querySelectorAll('#library .bundleHead,#library article[data-hover]')].find(el=>{
+    const box=el.getBoundingClientRect()
+    return box.bottom>libraryBox.top&&box.top<libraryBox.bottom
+  })
+  const anchorSelector=anchor&&(anchor.matches('.bundleHead')
+    ?`[data-bundle="${CSS.escape(anchor.closest('[data-bundle]').dataset.bundle)}"] .bundleHead`
+    :`article[data-hover="${CSS.escape(anchor.dataset.hover)}"]`)
+  const anchorOffset=anchor&&anchor.getBoundingClientRect().top-libraryBox.top
   document.body.className=`seed${s.seed} ${s.theme===1||s.theme===2&&dark.matches?'dark':''} ${s.density?'comfort':''}`
   const ctx=context()
   shell(ctx)
@@ -437,6 +446,8 @@ function render(animatePage=false) {
   icons()
   tick()
   document.querySelectorAll('main .scroll').forEach((el,i)=>el.scrollTop=scrolls[i]||0)
+  const restored=anchorSelector&&$('#library')?.querySelector(anchorSelector)
+  if(restored)$('#library').scrollTop+=restored.getBoundingClientRect().top-$('#library').getBoundingClientRect().top-anchorOffset
 }
 function commit(reset=false) {
   for(const p of s.plans)p.later=p.later.filter(key=>p.groups.some(g=>by[g[0]]?.key===key))
@@ -622,17 +633,24 @@ async function runDiagnostics(openModal=true) {
 function detail(c) {
   const star=(k,name)=>btn('star',(s.stars.includes(k)?'★ ':'☆ ')+name,k,'tone1')
   const isBanned=blocked(c,s.banned)
-  show(e(c.name),`<div class="stack details">
-    <div class="flow">${chip(e(c.teacher))}${chip(c.credits+' 学分',1)}${chip(e(c.nature),2)}${chip(e(c.teaching_class_type),3)}</div>
-    <small>课号 ${e(c.key)} · 教学班 ${c.id}</small><div>${e(c.time_place)}</div>
-    <div>考试 ${e(c.examText||'未提供')}</div><small>${e(c.batch_name)} · ${e(c.batch_type)}<br>${e(c.batch_code)}</small>
+  const group=plan().groups.find(g=>g.some(id=>by[id]?.key===c.key))
+  const inGroup=group?.includes(c.id),isP1=group?.[0]===c.id,isFixed=s.fixed.includes(c.id)
+  show(e(c.name),`<div class="stack details courseDetails">
+    <div class="detailIdentity"><span class="stamp tone${c.tone}">${icon('book-open')}</span><div class="grow"><strong>${e(c.teacher)}</strong><small>${e(c.key)} · ${e(c.id)}</small></div>${inGroup?chip('P'+(group.indexOf(c.id)+1)):isFixed?chip('官方已选',2):''}</div>
+    <div class="flow">${chip(c.credits+' 学分',1)}${c.nature?chip(e(c.nature),2):''}${chip(e(c.type),3)}</div>
+    <dl class="courseFacts"><div><dt>${icon('calendar-days')}上课</dt><dd>${e(c.time_place)}</dd></div>
+      <div><dt>${icon('clipboard-list')}考试</dt><dd>${e(c.examText||'未提供')}</dd></div>
+      <div><dt>${icon('users')}余量</dt><dd>${Math.max(0,(+c.capacity||0)-(+c.selected||0))} / ${e(c.capacity||'未知')}</dd></div>
+      <div><dt>${icon('layers')}批次</dt><dd>${e(c.batch_name||c.batch_code||'未提供')}</dd></div></dl>
     ${c.can_select==='0'?chip('目录标记不可选，请核对资格',4):''}
     ${c.has_test?chip('含绑定实验班，选课前请核实实验班号',1):''}
     <div class="flow">${star(c.key,'课程')}${star(c.teacher,'教师')}${btn('ban',isBanned?'取消屏蔽':'屏蔽教师',c.id,'tone4')}</div>
     <textarea maxlength="500" data-note="${c.id}" placeholder="本地备注">${e(s.notes[c.id])}</textarea>
-    <div class="flow">${btn('first','设为首选',c.id,'primary')}${btn('backup','加入备选',c.id,'tone0')}
-      ${btn('radar',s.radar.includes(c.id)?'移出雷达':'加入雷达',c.id,'tone2')}
-      ${btn('mark',s.fixed.includes(c.id)?'取消已选标记':'标记官方已选',c.id,'tone3')}</div></div>`)
+    ${!isFixed?`<label class="detailDestination"><span>${group?'课程分组':'添加到'}</span>${select(group?'start:'+c.key:'addTo',timingOptions,group?(plan().later.includes(c.key)?'later':'priority'):ui.addTo)}</label>`:''}
+    <div class="detailActions">${!isP1&&!isFixed?btn('first',icon('plus')+'设为首选',c.id,'primary'):''}${!inGroup&&!isFixed?btn('backup',icon('list-plus')+'加入备选',c.id,'tone0'):''}
+      ${group?btn('removeCourse',icon('trash-2')+'移出本地方案',c.id,'dangerAction'):''}</div>
+    <div class="flow detailSecondary">${btn('radar',icon('radar')+(s.radar.includes(c.id)?'移出雷达':'加入雷达'),c.id,'tiny tone2')}
+      ${btn('mark',isFixed?'取消本地已选标记':'标记官方已选',c.id,'tiny tone3')}</div></div>`)
   dialog.dataset.course=c.id
 }
 function review() {
@@ -650,7 +668,10 @@ function choose(c,backup) {
   if(fixed().some(x=>x.key===c.key))return notify('该课程已有官方已选标记')
   const groups=plan().groups, g=groups.find(g=>by[g[0]]?.key===c.key)
   if(!g&&backup)return notify('请先为同一门课设置首选')
-  if(!g)groups.push([c.id])
+  if(!g){
+    groups.push([c.id])
+    if(ui.addTo==='later')plan().later.push(c.key)
+  }
   else if(backup) {
     if(g.includes(c.id)||g.length>=3)return notify('已在队列中或备选已满')
     g.push(c.id)
@@ -665,6 +686,7 @@ function choose(c,backup) {
       g.splice(0,g.length,c.id,...g.filter(id=>id!==c.id))
     }
   }
+  if(ui.grouped)ui.bundleToggle.set(c.key,true)
   ui.cell=''
   dialog.close()
   commit(true)
@@ -960,8 +982,7 @@ document.addEventListener('click',async ev=>{
       }
       case 'clearHistory':s.history=[];break
       case 'moveUp':case 'moveDown':{
-        const idx=+id, target=act==='moveUp'?idx-1:idx+1
-        if(target<0||target>=p.groups.length) return
+        const [idx,target]=id.split(':').map(Number)
         ;[p.groups[idx],p.groups[target]]=[p.groups[target],p.groups[idx]]
         commit(true)
         return
@@ -1023,6 +1044,7 @@ document.addEventListener('click',async ev=>{
         return render()
       }
       case 'remove':p.groups=p.groups.map(g=>g.filter(x=>x!==id)).filter(g=>g.length);break
+      case 'removeCourse':p.groups=p.groups.filter(g=>!g.some(cid=>by[cid]?.key===c.key));break
       case 'preview':return preview([...list().filter(x=>x.key!==c.key),c],btn('first','设为首选',id,'primary'))
       case 'review':return review()
       case 'plans':return editPlans()
@@ -1103,7 +1125,7 @@ document.addEventListener('click',async ev=>{
       case 'ics':return download(p.name+'.ics',new Blob([calendar(list(),s.monday)],{type:'text/calendar;charset=utf-8'}))
     }
     dialog.close()
-    commit(['new','copy','delete','mark','remove','applySmart'].includes(act))
+    commit(['new','copy','delete','mark','remove','removeCourse','applySmart'].includes(act))
   }catch(error){notify(error.message)}
 })
 function watchList(q) {
@@ -1164,19 +1186,42 @@ document.addEventListener('dragstart',ev=>{
   const g=ev.target.closest('[data-group]')
   if(!g)return
   drag={group:+g.dataset.group,rank:ev.target.closest('[data-rank]')?.dataset.rank}
+  g.classList.add('dragging')
+  ev.dataTransfer.effectAllowed='move'
   ev.dataTransfer.setData('text/plain',g.dataset.group)
 })
-document.addEventListener('dragover',ev=>{if(drag&&ev.target.closest('[data-group]'))ev.preventDefault()})
-document.addEventListener('dragend',()=>drag=null)
-document.addEventListener('drop',ev=>{
-  const g=ev.target.closest('[data-group]')
-  if(!drag||!g)return
-  ev.preventDefault()
-  const i=+g.dataset.group,j=ev.target.closest('[data-rank]')?.dataset.rank
-  const arr=plan().groups
-  if(drag.rank==null)arr.splice(i,0,...arr.splice(drag.group,1))
-  else if(i===drag.group&&j!=null)arr[i].splice(+j,0,...arr[i].splice(+drag.rank,1))
+function clearQueueDrag() {
   drag=null
+  document.querySelectorAll('.dragging,.dropTarget').forEach(el=>el.classList.remove('dragging','dropTarget'))
+}
+document.addEventListener('dragover',ev=>{
+  const section=ev.target.closest('[data-queue-section]')
+  if(!drag||!section)return
+  ev.preventDefault()
+  ev.dataTransfer.dropEffect='move'
+  document.querySelectorAll('.dropTarget').forEach(el=>el.classList.remove('dropTarget'))
+  if(drag.rank==null)section.classList.add('dropTarget')
+})
+document.addEventListener('dragleave',ev=>{
+  const section=ev.target.closest('[data-queue-section]')
+  if(section&&!section.contains(ev.relatedTarget))section.classList.remove('dropTarget')
+})
+document.addEventListener('dragend',clearQueueDrag)
+document.addEventListener('drop',ev=>{
+  const section=ev.target.closest('[data-queue-section]')
+  const g=ev.target.closest('[data-group]')
+  if(!drag||!section)return
+  ev.preventDefault()
+  const i=g?+g.dataset.group:null,j=ev.target.closest('[data-rank]')?.dataset.rank
+  const arr=plan().groups
+  if(drag.rank==null) {
+    const source=arr[drag.group],key=source.map(id=>by[id]).find(Boolean).key
+    if(i===null)arr.push(...arr.splice(drag.group,1))
+    else arr.splice(i,0,...arr.splice(drag.group,1))
+    plan().later=plan().later.filter(x=>x!==key)
+    if(section.dataset.queueSection==='later')plan().later.push(key)
+  } else if(i===drag.group&&j!=null)arr[i].splice(+j,0,...arr[i].splice(+drag.rank,1))
+  clearQueueDrag()
   commit(true)
 })
 dialog.addEventListener('close',()=>{document.body.append($('#toast'));if(!page)render()})
