@@ -116,3 +116,45 @@ def credential_status() -> dict:
         return {"configured": bool(username), "username": username}
     finally:
         advapi.CredFree(entry)
+
+
+def read_secret(target_name: str) -> Optional[str]:
+    advapi = _credential_api()
+    entry = ctypes.POINTER(_CREDENTIALW)()
+    if not advapi.CredReadW(target_name, CRED_TYPE_GENERIC, 0, ctypes.byref(entry)):
+        error = ctypes.get_last_error()
+        if error == ERROR_NOT_FOUND:
+            return None
+        raise OSError(error, "读取 Windows 凭据管理器失败")
+    try:
+        item = entry.contents
+        return ctypes.string_at(item.CredentialBlob, item.CredentialBlobSize).decode("utf-8")
+    finally:
+        advapi.CredFree(entry)
+
+
+def save_secret(target_name: str, secret: str) -> None:
+    if not target_name or not secret:
+        raise ValueError("凭据名称和内容都不能为空")
+    raw = secret.encode("utf-8")
+    if len(raw) > 2560:
+        raise ValueError("凭据长度超出 Windows 凭据管理器限制")
+    buffer = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    credential = _CREDENTIALW()
+    credential.Type = CRED_TYPE_GENERIC
+    credential.TargetName = target_name
+    credential.Comment = "CourseGY SSH 登录凭据"
+    credential.CredentialBlobSize = len(raw)
+    credential.CredentialBlob = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte))
+    credential.Persist = CRED_PERSIST_LOCAL_MACHINE
+    credential.UserName = "CourseGY"
+    if not _credential_api().CredWriteW(ctypes.byref(credential), 0):
+        error = ctypes.get_last_error()
+        raise OSError(error, "写入 Windows 凭据管理器失败")
+
+
+def delete_secret(target_name: str) -> None:
+    if not _credential_api().CredDeleteW(target_name, CRED_TYPE_GENERIC, 0):
+        error = ctypes.get_last_error()
+        if error != ERROR_NOT_FOUND:
+            raise OSError(error, "删除 Windows 凭据管理器记录失败")

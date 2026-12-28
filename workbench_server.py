@@ -5,14 +5,17 @@ import argparse
 import ast
 import asyncio
 import contextlib
+import concurrent.futures
 import json
 import logging
 import os
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 import webbrowser
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,6 +25,7 @@ import requests
 from aiohttp import WSMsgType, web
 
 import credential_store
+import credential_sync
 import jnu_auth
 import scanner
 from live_engine import run_live_snatch
@@ -31,6 +35,10 @@ CATALOG = ROOT / "courses_catalog.json"
 STATE = ROOT / "workbench_state.json"
 CURL_FILE = ROOT / "curl_input.txt"
 LOG_FILE = ROOT / "snatch.log"
+REMOTE_CONFIG_FILE = ROOT / "remote_servers.json"
+REMOTE_STOP_RETRY_DELAYS = (2, 5, 10, 20, 30)
+REMOTE_STOP_CONFIRM_TIMEOUT = 30.0
+REMOTE_TERMINAL_STATUSES = {"stopped", "done", "error"}
 ASSETS = {
     "index.html", "styles.css", "app.js", "scheduler.js",
     "timetable.js", "exporter.js", "icons.js", "views.js", "snatch.js",
@@ -170,6 +178,53 @@ def read_enabled_login_credentials(state_path: Path):
         return None
 
 
+def read_remote_config(path: Path = REMOTE_CONFIG_FILE) -> Dict[str, Any]:
+    try:
+        value = json.loads(path.read_text("utf-8"))
+        if isinstance(value, dict) and isinstance(value.get("servers"), list):
+            return {"enabled": value.get("enabled") is True, "servers": value["servers"]}
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"enabled": False, "servers": []}
+
+
+def write_remote_config(value: Any, path: Path = REMOTE_CONFIG_FILE) -> Dict[str, Any]:
+    if not isinstance(value, dict) or not isinstance(value.get("servers"), list):
+        raise ValueError("服务器配置格式无效")
+    servers = []
+    seen = set()
+    for raw in value["servers"]:
+        if not isinstance(raw, dict):
+            raise ValueError("服务器条目格式无效")
+        name, host = str(raw.get("name") or "").strip(), str(raw.get("host") or "").strip()
+        user = str(raw.get("user") or "codex").strip()
+        sid = str(raw.get("id") or host).strip()
+        try:
+            port = int(raw.get("port") or 22)
+        except (TypeError, ValueError):
+            raise ValueError("SSH 端口必须是数字")
+        if not name or not host or not sid or not 1 <= port <= 65535 or sid in seen:
+            raise ValueError("服务器名称、地址、唯一 ID 或端口无效")
+        auth_type = raw.get("auth_type") if raw.get("auth_type") in ("key", "password") else "key"
+        node = {
+            "id": sid, "name": name, "host": host, "user": user, "port": port,
+            "auth_type": auth_type, "key_path": str(raw.get("key_path") or "").strip(),
+            "enabled": raw.get("enabled") is True,
+            "secret_target": f"CourseGY/SSH/{sid}",
+        }
+        if auth_type == "key" and not node["key_path"]:
+            raise ValueError(f"{name} 尚未填写私钥路径")
+        seen.add(sid)
+        servers.append(node)
+    data = {"enabled": value.get("enabled") is True, "servers": servers}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    return data
+
+
 class AuthManager:
     """管理本地活体 Cookie/Token、CDP 端口、服务器时间偏差与学生信息。"""
 
@@ -186,6 +241,79 @@ class AuthManager:
         self.ever_connected: bool = False
         self.drop_notified: bool = False
         self.lock: asyncio.Lock = asyncio.Lock()
+        self.synced_auth_path = Path(
+            os.environ.get("COURSEGY_AUTH_FILE", os.path.expanduser("~/.coursegy/auth.json"))
+        )
+        self.synced_auth_mtime: float = 0.0
+        self.remote_sync_report = None
+        self.remote_sync_callback = None
+
+    def _sync_credentials_async(self) -> None:
+        auth = self.auth
+        if not auth or auth.source == "sync":
+            return
+        config = read_remote_config(REMOTE_CONFIG_FILE)
+        nodes = [node for node in config["servers"] if node.get("enabled")]
+        if not config["enabled"] or not nodes:
+            return
+        payload = credential_sync.auth_payload(auth)
+
+        def worker() -> None:
+            try:
+                def sync_node(node):
+                    def report_attempt(attempt, ok, detail):
+                        if self.remote_sync_callback:
+                            self.remote_sync_callback({
+                                "name": node.get("name") or node["host"], "host": node["host"],
+                                "ok": ok, "attempt": attempt, "detail": detail, "complete": False,
+                            })
+                    return credential_sync.push_auth(payload, node, report_attempt)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+                    futures = {pool.submit(sync_node, node): node for node in nodes}
+                    for future in concurrent.futures.as_completed(futures):
+                        node = futures[future]
+                        try:
+                            result = future.result()
+                        except Exception as exc:
+                            result = {"ok": False, "detail": str(exc)}
+                        self.remote_sync_report = {
+                            "name": node.get("name") or node.get("host"),
+                            "host": node["host"], **result,
+                        }
+                        if self.remote_sync_callback:
+                            self.remote_sync_callback({**self.remote_sync_report, "complete": True})
+                        logger.info("[AUTH-SYNC] %s %s", node.get("name") or node["host"],
+                                    "成功" if result["ok"] else f"失败: {result.get('detail')}")
+            except Exception:
+                logger.exception("[AUTH-SYNC] 同步异常")
+
+        threading.Thread(target=worker, name="coursegy-auth-sync", daemon=True).start()
+
+    def load_synced_auth_if_changed(self) -> bool:
+        """远端运行时发现凭证文件更新后，验证并替换内存认证态。"""
+        try:
+            mtime = self.synced_auth_path.stat().st_mtime
+        except OSError:
+            return False
+        if mtime <= self.synced_auth_mtime:
+            return False
+        candidate = jnu_auth.load_auth_file(self.synced_auth_path)
+        if not candidate:
+            return False
+        status, student, reason = jnu_auth.verify_student_status(candidate, candidate.student_code)
+        if status != "ok" or not student:
+            logger.warning("[AUTH-SYNC] 收到的凭证校验失败: %s", reason)
+            self.synced_auth_mtime = mtime
+            return False
+        self.auth = candidate
+        self.student_data = student
+        self.ever_connected = True
+        self.drop_notified = False
+        self.last_verified_at = datetime.now().strftime("%H:%M:%S")
+        self.synced_auth_mtime = mtime
+        logger.info("[AUTH-SYNC] 已热加载同步凭证")
+        return True
 
     def verify_alive_status(self) -> tuple[str, str]:
         """轻量心跳保活与存活检测（明确区分 ok / auth_fail / transient）。"""
@@ -280,6 +408,7 @@ class AuthManager:
                     self.drop_notified = False
                     self.last_verified_at = datetime.now().strftime("%H:%M:%S")
                     self._try_sync_clock()
+                    self._sync_credentials_async()
                     return self.status_dict()
                 tried.append(f"CDP Token 校验失败({reason})" if reason else "CDP Token 已失效")
             else:
@@ -296,10 +425,15 @@ class AuthManager:
                     self.drop_notified = False
                     self.last_verified_at = datetime.now().strftime("%H:%M:%S")
                     self._try_sync_clock()
+                    self._sync_credentials_async()
                     return self.status_dict()
                 tried.append(f"curl_input.txt 校验失败({reason})" if reason else "curl_input.txt 已过期")
             else:
                 tried.append("curl_input.txt 缺失或格式无效")
+
+        if source == "auto" and self.load_synced_auth_if_changed():
+            self._try_sync_clock()
+            return self.status_dict()
 
         # 保护内存中已有登录态：若 CDP 关闭、cURL 不可用或单次网络抖动，先校验内存登录态，非明确 auth_fail 绝不误清空
         if self.auth is not None:
@@ -569,13 +703,30 @@ class AuthManager:
         }
 
 
-def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path: Path = CURL_FILE) -> web.Application:
+def create_app(
+    state_path: Path = STATE,
+    catalog_path: Path = CATALOG,
+    curl_path: Path = CURL_FILE,
+    remote_config_path: Optional[Path] = None,
+) -> web.Application:
     app = web.Application(middlewares=[local_only], client_max_size=2**20)
     auth_mgr = AuthManager(curl_path=curl_path)
+    remote_config_file = remote_config_path or (REMOTE_CONFIG_FILE if state_path == STATE else state_path.with_name("remote_servers.json"))
+
+    def load_remote_config() -> Dict[str, Any]:
+        return read_remote_config(remote_config_file)
+
     active_sockets: set[web.WebSocketResponse] = set()
     assist_task_holder: Dict[str, Optional[asyncio.Task]] = {"task": None}
     # 全局实操单实例互斥锁状态：防止多标签页同时发起实操抢课撞锁
     live_snatch_holder: Dict[str, Any] = {"task": None, "ws": None}
+    remote_task_holder: Dict[str, Any] = {"task": None, "task_id": None}
+    remote_stop_holder: Dict[str, Any] = {
+        "task": None,
+        "task_id": None,
+        "states": {},
+        "node_tasks": {},
+    }
 
     def is_live_snatch_running() -> bool:
         t = live_snatch_holder.get("task")
@@ -588,6 +739,200 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                 continue
             with contextlib.suppress(ConnectionError, RuntimeError):
                 await sock.send_json(payload)
+
+    event_loop = asyncio.get_running_loop()
+    auth_mgr.remote_sync_callback = lambda report: asyncio.run_coroutine_threadsafe(
+        broadcast({"type": "remote_sync", **report}), event_loop
+    )
+
+    async def run_remote_nodes(task_id: str, groups, courses, wishes, opts, nodes):
+        auth = auth_mgr.auth
+        if not auth:
+            await broadcast({"type": "remote_status", "message": "本机尚未认证，无法同步远端凭证"})
+            if remote_task_holder.get("task") is asyncio.current_task():
+                remote_task_holder["task"] = None
+                remote_task_holder["task_id"] = None
+            return
+        payload = credential_sync.auth_payload(auth)
+        task_payload = {
+            "groups": groups,
+            "courses": {cid: courses[cid] for cid in dict.fromkeys(cid for group in groups for cid in group)},
+            "wishes": wishes,
+            "options": opts,
+        }
+        cursors = {node["id"]: 0 for node in nodes}
+
+        async def retry(operation, node):
+            last_error = ""
+            for attempt in range(6):
+                try:
+                    result = await asyncio.to_thread(operation, node)
+                    if result.get("ok"):
+                        return result
+                    last_error = str(result.get("detail") or result.get("error") or result)
+                except Exception as exc:
+                    last_error = str(exc)
+                if attempt < 5:
+                    await asyncio.sleep((2, 5, 10, 20, 30)[attempt])
+            return {"ok": False, "detail": last_error}
+
+        async def one_node(node):
+            name = node.get("name") or node["host"]
+            node_id = remote_node_key(node)
+            await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": "syncing"})
+            try:
+                sync_result = await asyncio.to_thread(credential_sync.push_auth, payload, node)
+            except Exception as exc:
+                sync_result = {"ok": False, "detail": str(exc)}
+            if not sync_result.get("ok"):
+                await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": "error", "message": sync_result.get("detail", "")})
+                return
+            await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": "starting"})
+            start = await retry(lambda n: credential_sync.remote_start(n, task_id, task_payload), node)
+            if not start.get("ok"):
+                await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": "error", "message": start.get("detail", "")})
+                return
+            await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": "running"})
+            while True:
+                try:
+                    result = await asyncio.to_thread(credential_sync.remote_status, node, task_id, cursors[node["id"]])
+                    if result.get("ok"):
+                        for event in result.get("events", []):
+                            cursors[node["id"]] = max(cursors[node["id"]], int(event.get("seq", 0)))
+                            await broadcast({"type": "remote_event", "node": name, "event": event})
+                        state = result.get("state") or {}
+                        if state.get("status") in ("done", "error", "stopped"):
+                            await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": state["status"]})
+                            return
+                    else:
+                        await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": "offline", "message": result.get("error", "")})
+                except Exception as exc:
+                    await broadcast({"type": "remote_status", "node": name, "node_id": node_id, "status": "offline", "message": str(exc)})
+                await asyncio.sleep(2)
+
+        await asyncio.gather(*(one_node(node) for node in nodes), return_exceptions=True)
+        if remote_task_holder.get("task") is asyncio.current_task():
+            remote_task_holder["task"] = None
+            remote_task_holder["task_id"] = None
+
+    def remote_node_key(node: Dict[str, Any]) -> str:
+        return str(node.get("id") or node.get("host"))
+
+    def remote_node_name(node: Dict[str, Any]) -> str:
+        return str(node.get("name") or node.get("host"))
+
+    async def update_remote_stop_state(
+        node: Dict[str, Any],
+        status: str,
+        message: str = "",
+        attempt: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        key = remote_node_key(node)
+        state = {
+            "node_id": key,
+            "node": remote_node_name(node),
+            "status": status,
+            "message": message,
+            "attempt": attempt,
+            "updated_at": time.time(),
+        }
+        remote_stop_holder["states"][key] = state
+        payload = {"type": "remote_status", **state}
+        await broadcast(payload)
+        return state
+
+    def remote_stop_summary(task_id: str) -> Dict[str, Any]:
+        states = {
+            key: dict(value)
+            for key, value in remote_stop_holder.get("states", {}).items()
+        }
+        terminal = {"stopped", "done", "error", "offline", "timeout"}
+        return {
+            "type": "stop_summary",
+            "task_id": task_id,
+            "complete": not states or all(item.get("status") in terminal for item in states.values()),
+            "nodes": states,
+        }
+
+    async def stop_remote_node(task_id: str, node: Dict[str, Any]) -> Dict[str, Any]:
+        name = remote_node_name(node)
+        last_error = ""
+        await update_remote_stop_state(node, "stopping", "正在发送停止请求", 0)
+        for attempt in range(len(REMOTE_STOP_RETRY_DELAYS) + 1):
+            try:
+                result = await asyncio.to_thread(credential_sync.remote_stop, node, task_id)
+                if result.get("ok"):
+                    await update_remote_stop_state(node, "stopping", "停止请求已发送，等待远端确认", attempt + 1)
+                    deadline = time.monotonic() + REMOTE_STOP_CONFIRM_TIMEOUT
+                    while time.monotonic() < deadline:
+                        try:
+                            final = await asyncio.to_thread(credential_sync.remote_status, node, task_id, 0)
+                            if final.get("ok"):
+                                state = final.get("state") or {}
+                                status = str(state.get("status") or "unknown")
+                                if status in REMOTE_TERMINAL_STATUSES:
+                                    detail = str(state.get("error") or state.get("message") or "")
+                                    return await update_remote_stop_state(node, status, detail, attempt + 1)
+                                last_error = ""
+                            else:
+                                last_error = str(final.get("error") or final.get("detail") or final)
+                        except Exception as exc:
+                            last_error = str(exc)
+                        await asyncio.sleep(1)
+                    message = "30 秒内未收到远端终态"
+                    if last_error:
+                        message += f" · {last_error}"
+                    return await update_remote_stop_state(node, "timeout", message, attempt + 1)
+                last_error = str(result.get("error") or result.get("detail") or result)
+            except Exception as exc:
+                last_error = str(exc)
+            await update_remote_stop_state(node, "stopping", last_error, attempt + 1)
+            if attempt < len(REMOTE_STOP_RETRY_DELAYS):
+                await asyncio.sleep(REMOTE_STOP_RETRY_DELAYS[attempt])
+        return await update_remote_stop_state(node, "error", last_error, len(REMOTE_STOP_RETRY_DELAYS) + 1)
+
+    async def stop_remote_nodes(task_id: str, nodes: List[Dict[str, Any]]):
+        await broadcast({
+            "type": "stop_started",
+            "task_id": task_id,
+            "nodes": [{"id": remote_node_key(node), "name": remote_node_name(node)} for node in nodes],
+        })
+        results = await asyncio.gather(
+            *(stop_remote_node(task_id, node) for node in nodes),
+            return_exceptions=True,
+        )
+        for node, result in zip(nodes, results):
+            if isinstance(result, Exception):
+                await update_remote_stop_state(node, "error", str(result))
+        summary = remote_stop_summary(task_id)
+        await broadcast(summary)
+        return summary
+
+    async def retry_remote_node(node_id: str) -> Dict[str, Any]:
+        task_id = remote_stop_holder.get("task_id")
+        if not task_id:
+            return {"ok": False, "error": "没有可重试的远端停止任务"}
+        config = load_remote_config()
+        node = next(
+            (item for item in config["servers"] if item.get("enabled") and remote_node_key(item) == str(node_id)),
+            None,
+        )
+        if not node:
+            return {"ok": False, "error": "找不到已启用的远端节点"}
+        key = remote_node_key(node)
+        existing = remote_stop_holder["node_tasks"].get(key)
+        if existing and not existing.done():
+            return {"ok": True, "status": "stopping", "node_id": key}
+
+        async def _retry():
+            try:
+                await stop_remote_node(task_id, node)
+            finally:
+                remote_stop_holder["node_tasks"].pop(key, None)
+                await broadcast(remote_stop_summary(task_id))
+
+        remote_stop_holder["node_tasks"][key] = asyncio.create_task(_retry())
+        return {"ok": True, "status": "started", "node_id": key}
 
     def start_fast_assist_bg(
         port: int,
@@ -785,6 +1130,65 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
         except (OSError, RuntimeError) as exc:
             raise web.HTTPServiceUnavailable(text=str(exc))
 
+    async def remote_config_status(_request):
+        config = load_remote_config()
+        for node in config["servers"]:
+            node["secret_configured"] = bool(
+                credential_store.read_secret(str(node.get("secret_target") or f"CourseGY/SSH/{node['id']}"))
+            ) if node.get("auth_type") == "password" else False
+        return web.json_response(config)
+
+    async def remote_config_save(request: web.Request):
+        try:
+            body = await request.json()
+            previous = load_remote_config()
+            saved = write_remote_config(body, remote_config_file)
+            new_by_id = {node["id"]: node for node in saved["servers"]}
+            for node in previous["servers"]:
+                if (node.get("auth_type") == "password"
+                        and new_by_id.get(node.get("id"), {}).get("auth_type") != "password"):
+                    credential_store.delete_secret(f"CourseGY/SSH/{node['id']}")
+            for node in saved["servers"]:
+                node["secret_configured"] = bool(
+                    credential_store.read_secret(str(node["secret_target"]))
+                ) if node["auth_type"] == "password" else False
+            return web.json_response(saved)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        except (OSError, RuntimeError) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc))
+
+    async def remote_secret_save(request: web.Request):
+        try:
+            body = await request.json()
+            sid, secret = str(body.get("id") or "").strip(), str(body.get("secret") or "")
+            if not sid or not secret:
+                raise ValueError("服务器 ID 和密码不能为空")
+            await asyncio.to_thread(credential_store.save_secret, f"CourseGY/SSH/{sid}", secret)
+            return web.json_response({"configured": True})
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        except (OSError, RuntimeError) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc))
+
+    async def remote_test(request: web.Request):
+        try:
+            node = (await request.json()).get("server")
+            if not isinstance(node, dict):
+                raise ValueError("缺少服务器配置")
+            test_config_path = remote_config_file.with_name(".remote-test.json")
+            node = write_remote_config(
+                {"enabled": False, "servers": [node]},
+                test_config_path,
+            )["servers"][0]
+            test_config_path.unlink(missing_ok=True)
+            result = await asyncio.to_thread(credential_sync.test_connection, node)
+            return web.json_response(result)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        except Exception as exc:
+            return web.json_response({"ok": False, "detail": str(exc)})
+
     async def auth_bring_front(request: web.Request):
         body = await request.json() if request.can_read_body else {}
         port = int(body.get("cdp_port") or auth_mgr.cdp_port or 9222)
@@ -975,6 +1379,30 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                     live_snatch_holder["task"] = None
                     live_snatch_holder["ws"] = None
                 task = None
+            remote_id = remote_task_holder.get("task_id")
+            remote_watch = remote_task_holder.get("task")
+            if remote_watch and not remote_watch.done():
+                remote_watch.cancel()
+                with contextlib.suppress(asyncio.CancelledError, ConnectionError, RuntimeError):
+                    await remote_watch
+            if remote_id:
+                config = load_remote_config()
+                nodes = [node for node in config["servers"] if node.get("enabled")]
+                stop_task = remote_stop_holder.get("task")
+                if (
+                    not stop_task
+                    or stop_task.done()
+                    or remote_stop_holder.get("task_id") != remote_id
+                ):
+                    remote_stop_holder["task_id"] = remote_id
+                    remote_stop_holder["states"] = {}
+                    remote_stop_holder["node_tasks"] = {}
+                    stop_task = asyncio.create_task(stop_remote_nodes(remote_id, nodes))
+                    remote_stop_holder["task"] = stop_task
+                with contextlib.suppress(asyncio.CancelledError, ConnectionError, RuntimeError):
+                    await stop_task
+                remote_task_holder["task"] = None
+                remote_task_holder["task_id"] = None
 
         try:
             async for msg in ws:
@@ -988,6 +1416,13 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                     if mtype == "stop":
                         await stop()
                         await ws.send_json({"type": "stopped"})
+                        continue
+                    if mtype == "retry_stop":
+                        result = await retry_remote_node(str(payload.get("node_id") or ""))
+                        if not result.get("ok"):
+                            await ws.send_json({"type": "error", "message": result.get("error", "远端停止重试失败")})
+                        else:
+                            await ws.send_json({"type": "stop_retry_started", **result})
                         continue
                     if task and not task.done():
                         raise ValueError("当前连接已有任务运行中，请先停止")
@@ -1024,6 +1459,15 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                         task = asyncio.create_task(_live_wrapper())
                         live_snatch_holder["task"] = task
                         live_snatch_holder["ws"] = ws
+                        remote_config = load_remote_config()
+                        remote_nodes = [node for node in remote_config["servers"] if node.get("enabled")]
+                        if remote_config["enabled"] and remote_nodes:
+                            remote_id = str(uuid.uuid4())
+                            remote_task_holder["task_id"] = remote_id
+                            remote_task_holder["task"] = asyncio.create_task(
+                                run_remote_nodes(remote_id, groups, courses, wishes, opts, remote_nodes)
+                            )
+                            await ws.send_json({"type": "remote_status", "message": f"正在启动 {len(remote_nodes)} 台远端服务器"})
                     else:
                         raise ValueError
                 except (ValueError, TypeError, KeyError, OSError) as exc:
@@ -1046,6 +1490,10 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
     app.router.add_get("/api/auth/credentials", credentials_status)
     app.router.add_post("/api/auth/credentials", save_credentials)
     app.router.add_post("/api/auth/credentials/delete", clear_credentials)
+    app.router.add_get("/api/remote", remote_config_status)
+    app.router.add_put("/api/remote", remote_config_save)
+    app.router.add_post("/api/remote/secret", remote_secret_save)
+    app.router.add_post("/api/remote/test", remote_test)
     app.router.add_post("/api/auth/bring-front", auth_bring_front)
     app.router.add_post("/api/auth/close-browser", auth_close_browser)
 
@@ -1071,6 +1519,13 @@ def create_app(state_path: Path = STATE, catalog_path: Path = CATALOG, curl_path
                     pass
 
                 await asyncio.sleep(interval)
+                if auth_mgr.load_synced_auth_if_changed():
+                    await broadcast({
+                        "type": "auth_recovered",
+                        "message": "已热加载本机 SSH 同步的最新登录态",
+                        "auth": auth_mgr.status_dict(False),
+                    })
+                    continue
                 if not guard_on or not auth_mgr.ever_connected:
                     continue
                 # 实操抢课运行期间暂停后台保活守护，避免与实操并发争抢认证锁或弹窗干扰

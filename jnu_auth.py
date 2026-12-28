@@ -21,6 +21,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -74,6 +75,27 @@ class AuthContext:
             "user-agent": DEFAULT_UA,
             "x-requested-with": "XMLHttpRequest",
         }
+
+
+def load_auth_file(filepath: str | os.PathLike[str]) -> Optional[AuthContext]:
+    """读取由本机 SSH 同步的认证态文件。"""
+    try:
+        data = json.loads(Path(filepath).expanduser().read_text("utf-8"))
+        if not isinstance(data, dict) or not data.get("cookie") or not data.get("token"):
+            return None
+        return AuthContext(
+            cookie=str(data["cookie"]),
+            token=str(data["token"]),
+            student_code=str(data.get("student_code") or ""),
+            campus=str(data.get("campus") or "2"),
+            student_name=str(data.get("student_name") or ""),
+            referer=str(data.get("referer") or ""),
+            source="sync",
+            batch_hints=dict(data.get("batch_hints") or {}),
+            course_type_hints=dict(data.get("course_type_hints") or {}),
+        )
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def find_browser_executable() -> Optional[str]:
@@ -1245,6 +1267,15 @@ def get_valid_auth(
                 return curl_auth, stu
             else:
                 print(f"[!] {os.path.basename(curl_path)} 中的 Cookie/Token 已过期或无效。")
+
+    synced_path = os.environ.get("COURSEGY_AUTH_FILE", os.path.expanduser("~/.coursegy/auth.json"))
+    if source == "auto":
+        synced_auth = load_auth_file(synced_path)
+        if synced_auth:
+            stu = verify_and_fetch_student(synced_auth, fallback_student_code)
+            if stu:
+                print(f"[+] 通过同步凭证认证成功: {synced_auth.student_name} ({synced_auth.student_code})")
+                return synced_auth, stu
 
     if source in ("auto", "cdp") and wait_cdp_if_needed:
         cdp_auth = wait_for_cdp_login(port=cdp_port, auto_launch=True)

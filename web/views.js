@@ -10,6 +10,11 @@ export const check=(key,text,on,disabled=false)=>`<label><input type="checkbox" 
 export const select=(key,opts,val)=>`<select class="expressiveSelect" aria-label="${e(key)}" data-bind="${e(key)}"><button type="button"><selectedcontent></selectedcontent></button>${opts.map(([v,t])=>`<option value="${e(v)}" ${String(v)===String(val)?'selected':''}>${e(t)}</option>`).join('')}</select>`
 export const timingOptions=[['priority','优先抢'],['later','随后选']]
 export const split=(act,label,items)=>`<div class="split">${btn(act,label,'','primary')}<details><summary title="更多操作">${icon('chevron-down')}</summary><section>${items}</section></details></div>`
+const remoteStatusText={
+  syncing:'同步凭证中',starting:'启动中',running:'运行中',stopping:'停止中',
+  stopped:'已停止',done:'已结束',error:'失败',offline:'离线',timeout:'超时',unknown:'未知',
+}
+const remoteStatusTone=status=>status==='running'?0:['stopped','error','offline','timeout'].includes(status)?4:status==='done'?0:['stopping','syncing','starting'].includes(status)?1:2
 
 const modes=['排课','指挥室','捡漏','设置']
 const symbols=['calendar-check','radio','radar','settings']
@@ -39,7 +44,6 @@ export function shell({s,data,batches:liveBatches,page,list,online,auth}) {
     <button class="chip ${a.clock_synced?'tone0':'tone1'}" data-act="syncTime" id="clock" title="点击立即校准教务服务器时间"></button>`
   document.querySelector('nav').innerHTML=modes.map((m,i)=>btn('nav',icon(symbols[i])+m,i,i===page?'active':'')).join('')
 }
-
 export const categories=['方案内','通选','体育','全部','官方已选']
 export const sortOptions=[
   ['default','默认排序'],
@@ -74,7 +78,6 @@ function compareCourses(a,b,sortKey,s) {
         a.teacher.localeCompare(b.teacher,'zh-CN') || a.id.localeCompare(b.id)
   }
 }
-
 export function isBundleOpen(key,totalBundles,ui) {
   if(ui.bundleToggle.has(key)) return ui.bundleToggle.get(key)
   if(ui.expandAll!==null) return ui.expandAll
@@ -303,7 +306,7 @@ export function diagList(diag) {
   }).join('')}</div>`
 }
 
-export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth,diag}) {
+export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth,diag,remoteRunNodes,stopPending,stopSummary}) {
   const rows=run.groups??plan.groups, problems=issues(list), a=auth||{}
   const effBatch=targetBatch||batch||{}
   const beginStr=effBatch.begin_time||''
@@ -312,6 +315,25 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
     : '未对时 · 点击「校准时间」对齐教务服务器时钟'
   const modeTag=run.active?chip('实操运行中 · LIVE',4):chip('实操待命',0)
   const engChip=`全量并发 · 每课 ${s.requestIntervalMs}ms · 超时 ${s.timeoutSec}s`
+  const remoteNodes=Object.values(remoteRunNodes||{})
+  const remoteFailures=remoteNodes.filter(node=>['error','offline','timeout'].includes(node.status)).length
+  const remoteSummary=stopPending
+    ? chip('停止中 · 等待所有节点确认',1)
+    : stopSummary
+      ? chip(remoteFailures?`部分节点未确认 · ${remoteFailures} 台`: '本机和远端均已结束',remoteFailures?4:0)
+      : chip('远端状态',2)
+  const remotePanel=remoteNodes.length?`<section class="panel stack remoteStatusPanel">
+    <div class="row"><h2>远端服务器状态</h2><div class="grow"></div>${remoteSummary}</div>
+    <div class="remoteStatusGrid">${remoteNodes.map(node=>{
+      const label=remoteStatusText[node.status]||node.status||'未知'
+      const canRetry=(stopPending||stopSummary)&&['error','offline','timeout'].includes(node.status)
+      return `<div class="remoteStatusItem tone${remoteStatusTone(node.status)}">
+        <div class="row"><strong>${e(node.name||node.id)}</strong><div class="grow"></div>${chip(label,remoteStatusTone(node.status))}</div>
+        <small>${e(node.message||'')}</small>
+        ${canRetry?btn('retryStop','重试停止',node.id,'tiny bad'):''}
+      </div>`
+    }).join('')}</div>
+  </section>`:''
   return `<div class="page commandPage stack pageEnter"><section class="panel stack countdown">
     <div class="row">
       <h3>${beginStr?`距 ${e(beginStr)} 开抢`:'暂无预设开抢时间'} · ${a.clock_synced?'已对齐教务服务器时间':'本机时间（未对时）'}</h3>
@@ -330,6 +352,7 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
         btn('stop','停止任务')
       )}
     </div>
+    ${remotePanel}
     <div class="flow">
       ${chip(a.connected?`${a.source.toUpperCase()} 认证存活 · ${a.student_name}`:'未认证 · 请先抓Token/导cURL',a.connected?0:4)}
       ${chip(clockLabel,a.clock_synced?0:1)}
@@ -352,7 +375,7 @@ export function command({s,by,plan,list,run,online,offset,batch,targetBatch,auth
       return `<tr><td>${i+1}</td><td>${e(c.name)}<small>${e(c.teacher)}${c.batch_type==='01'?` · 志愿 ${s.wishes[c.id]||1}`:''}</small></td>
       <td>${c.id}</td><td>${e(c.teaching_class_type)}</td><td title="${e(step?.detail||'')}">${chip(stText,stTone)}</td><td>${step?.attempts||step?.rank||0}</td><td>${step?.ms!=null?step.ms+'ms':'-'}</td></tr>`
     }).join('')}</tbody></table></section>
-    <div class="stack"><section class="panel stack grow"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」查看连接状态，或选择「实操倒计时待命」'}</div></section>
+    <div class="stack"><section class="panel stack logPanel"><div class="row"><h2>实时通信日志</h2><div class="grow"></div>${btn('copyLog','复制','','tiny tone5')}${btn('clearLog','清空','','tiny tone5')}</div><div class="log grow scroll">${run.log.map(l=>`<div>${e(l)}</div>`).join('')||'点击「网络全面自检」查看连接状态，或选择「实操倒计时待命」'}</div></section>
     <section class="panel stack verify"><h2>官方课表终验 (courseResult.do)</h2><h3>已核验落袋 ${s.fixed.length} 门</h3>
     <div class="flow">${s.fixed.map(id=>chip(e(by[id]?.name||id))).join('')||'<small>尚未同步官方已选</small>'}</div>
     <div class="flow">${btn('syncSelected',icon('cloud-download')+'云端拉取官方已选','','primary')}${btn('miss','未中课程转捡漏','','outline')}</div></section></div>
@@ -391,10 +414,10 @@ export function radar({s,by,watch,auth,run}) {
     </div></div>`
 }
 
-export function settings({s,data,offset,all,auth,loginCredential}) {
+export function settings({s,data,offset,all,auth,loginCredential,remoteConfig}) {
   const a=auth||{}
-  const labels=['浏览器与 CDP 自动认证','抢课设置','会话与已选课程','课表与外观']
-  const icons=['panel-top','zap','shield-check','palette']
+  const labels=['浏览器与 CDP 自动认证','抢课设置','会话与已选课程','课表与外观','多服务器抢课']
+  const icons=['panel-top','zap','shield-check','palette','server']
   const head=i=>`<h2><span class="stamp tone${i}">${icon(icons[i])}</span>${labels[i]}</h2>`
   const segments=(key,text)=>`<div class="tabs">${text.map((v,i)=>btn('set',v,key+':'+i,s[key]===i?'selected':'')).join('')}</div>`
   const authSummary=a.connected
@@ -435,6 +458,28 @@ export function settings({s,data,offset,all,auth,loginCredential}) {
       <label>登录成功后调试浏览器 ${select('afterLoginBrowser',[['minimize','自动最小化到任务栏（推荐，保留CDP续签）'],['keep','保持打开不隐藏'],['close','自动关闭（仅靠HTTP保活）']],s.afterLoginBrowser||'minimize')}</label>
       <h3>已屏蔽教师</h3><div class="flow">${s.banned.map(t=>btn('unban',e(t)+' ×',t,'tone4')).join('')||'暂无'}</div>
       <div class="flow">${btn('syncSelected','云端同步官方已选','','tone0')}</div>
+    </section>
+    <section class="settingsSection stack">${head(4)}
+      ${check('remoteEnabled','在其它服务器上同步抢课',remoteConfig?.enabled===true)}
+      <small>开启后，认证刷新会自动同步 Cookie 和 Token。启动或停止抢课时会通过 SSH 控制下方已启用的服务器。SSH 密码保存在 Windows 凭据管理器。</small>
+      ${(remoteConfig?.servers||[]).map((node,i)=>`<div class="settingsSection stack remoteNode" data-remote-index="${i}">
+        <div class="row"><strong>${e(node.name||`服务器 ${i+1}`)}</strong><div class="grow"></div>${btn('remoteRemove','删除',String(i),'tiny bad')}</div>
+        <label>启用此服务器<input type="checkbox" data-remote-field="enabled" data-remote-index="${i}" ${node.enabled?'checked':''}></label>
+        <label>名称<input data-remote-field="name" data-remote-index="${i}" value="${e(node.name||'')}"></label>
+        <label>IP 或主机名<input data-remote-field="host" data-remote-index="${i}" value="${e(node.host||'')}" placeholder="198.51.100.10"></label>
+        <div class="timingGrid">
+          <label>用户名<input data-remote-field="user" data-remote-index="${i}" value="${e(node.user||'codex')}"></label>
+          <label>SSH 端口<input type="number" min="1" max="65535" data-remote-field="port" data-remote-index="${i}" value="${+(node.port||22)}"></label>
+        </div>
+        <label>认证方式<select data-remote-field="auth_type" data-remote-index="${i}">
+          <option value="key" ${node.auth_type!=='password'?'selected':''}>私钥文件</option>
+          <option value="password" ${node.auth_type==='password'?'selected':''}>SSH 密码</option>
+        </select></label>
+        ${node.auth_type==='password'?`<label>SSH 密码<input type="password" autocomplete="new-password" data-remote-secret="${i}" placeholder="${node.secret_configured?'密码已保存，留空则保持不变':'输入 SSH 密码'}"></label>`
+          :`<label>本机私钥路径<input data-remote-field="key_path" data-remote-index="${i}" value="${e(node.key_path||'')}" placeholder="C:\\Users\\YourName\\.ssh\\id_ed25519"></label>`}
+        <div class="flow">${btn('remoteTest','测试 SSH',String(i),'tiny tone2')}</div>
+      </div>`).join('')}
+      <div class="flow">${btn('remoteAdd','添加服务器','','tone2')}${btn('remoteSave','保存服务器设置','','primary')}</div>
     </section>
     <section class="settingsSection stack">${head(3)}
       <div class="row">

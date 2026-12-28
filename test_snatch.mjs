@@ -38,7 +38,7 @@ test('settings show three submission inputs and the queue preserves independent 
   assert.match(html,/data-bind="useSavedLoginCredentials"/)
   assert.ok(!html.includes('id="loginPassword"'))
   assert.match(html,/class="settingsList"/)
-  assert.equal((html.match(/class="settingsSection stack"/g)||[]).length,4)
+  assert.equal((html.match(/class="settingsSection stack"/g)||[]).length,5)
   assert.ok(!html.includes('class="tiles'))
   const timing=html.match(/<div class="timingGrid">([\s\S]*?)<\/div>/)[1]
   assert.equal((timing.match(/<input/g)||[]).length,3)
