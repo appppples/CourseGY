@@ -6,7 +6,7 @@ import {snatchDefaults,migrateSnatchSettings,snatchOptions,laterStartDescription
 
 const $=selector=>document.querySelector(selector), dialog=$('dialog')
 const ui={q:'',tab:0,cell:'',expanded:new Set(),safe:false,open:false,star:false,
-  sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null,addTo:'priority'}
+  sort:'default',grouped:true,bundleToggle:new Map(),expandAll:null,addTo:'priority',nature:'all'}
 const watch={on:false,count:0,updated:''}
 const newRun=()=>({active:false,live:false,armed:false,overloadCount:0,rateLimitCount:0,log:[],steps:{}})
 let s,data,all,by,page=0,offset=0,ws,run=newRun(),options,solutions,drag,toastTimer,audio
@@ -707,7 +707,8 @@ function openSmart() {
   compute()
 }
 function compute() {
-  solutions=solve(all,{...options,fixed:fixed(),stars:s.stars,banned:s.banned})
+  const scoped=all.filter(c=>!batch()?.code||c.batch_code===batch().code)
+  solutions=solve(scoped,{...options,fixed:fixed(),stars:s.stars,banned:s.banned})
   $('#results').innerHTML=results(solutions)
   icons()
 }
@@ -1014,6 +1015,7 @@ document.addEventListener('click',async ev=>{
         return
       }
       case 'clearCell':ui.cell='';return render()
+      case 'natureFilter':ui.nature=id;return render()
       case 'cell':
         if(dialog.open)return
         ui.cell=ui.cell===id?'':id
@@ -1175,7 +1177,7 @@ document.addEventListener('change',async({target:t})=>{
     s[k]=Number(v)
   }
   else s[k]=v
-  if(k==='batch')ui.tab=batch().type_code==='01'?1:0
+  if(k==='batch')ui.tab=3
   commit(k==='active')
 })
 for(const event of ['mouseover','mouseout'])document.addEventListener(event,ev=>{

@@ -29,7 +29,7 @@ export function shell({s,data,batches:liveBatches,page,list,online,auth}) {
   }
   const batches=liveBatches||data.batches||[]
   const batchOpts=batches.length
-    ? batches.map(b=>[b.code,b.name||`${(data.campus||'').replace('校区','')} · ${b.type_code==='01'?'通选课预选':'专业课正选'}`])
+    ? batches.map(b=>[b.code,`${b.type_code==='01'?'通选批次':'专业课批次'} · ${b.name||''}`])
     : [['','暂无可选批次']]
   document.querySelector('header').innerHTML=`<h1>${icon('graduation-cap')}暨大选课工作台</h1>
     ${select('batch',batchOpts,s.batch)}
@@ -40,7 +40,7 @@ export function shell({s,data,batches:liveBatches,page,list,online,auth}) {
   document.querySelector('nav').innerHTML=modes.map((m,i)=>btn('nav',icon(symbols[i])+m,i,i===page?'active':'')).join('')
 }
 
-export const categories=['方案内','通选','体育','全校','官方已选']
+export const categories=['方案内','通选','体育','全部','官方已选']
 export const sortOptions=[
   ['default','默认排序'],
   ['name','按课名 A-Z'],
@@ -52,6 +52,9 @@ export const sortOptions=[
 
 const seatLeft=c=>Math.max(0,(+c.capacity||0)-(+c.selected||0))
 const timeScore=c=>c.slots.length?Math.min(...c.slots.map(s=>s.day*100+s.start)):9999
+const natureLabel=c=>String(c.nature||'').includes('必修')?'必修':
+  /选修|限选|任选/.test(String(c.nature||''))?'选修':'其他'
+const batchLabel=c=>c.batch_type==='01'?'通选批次':'专业课批次'
 
 function compareCourses(a,b,sortKey,s) {
   switch(sortKey) {
@@ -88,11 +91,13 @@ function renderClassRow(c,{s,list,plan},compact=false) {
   const left=seatLeft(c)
   const capCls=left===0?'capFull':'capOk'
   const seatText=left===0?`已满 ${e(c.selected)}/${e(c.capacity)}`:`已选 ${e(c.selected)}/${e(c.capacity)} · 余 ${left}`
+  const tags=`<span class="courseTag ${natureLabel(c)==='必修'?'requiredTag':natureLabel(c)==='选修'?'electiveTag':'otherTag'}">${natureLabel(c)}</span>
+    <span class="courseTag ${c.batch_type==='01'?'generalBatchTag':'majorBatchTag'}">${batchLabel(c)}</span>`
   const titleHtml=compact
     ? `<strong>${starFlag}${e(c.teacher)}${noteFlag}</strong>
-       <small>${e(c.short||'时间待核')} · <span class="${capCls}">${seatText}</span></small>`
+       <small>${e(c.short||'时间待核')} · <span class="${capCls}">${seatText}</span></small><span class="courseTags">${tags}</span>`
     : `<strong>${starFlag}${e(c.name)}${noteFlag}</strong>
-       <small>${e(c.teacher)} · ${e(c.short||'时间待核')} · <span class="${capCls}">${seatText}</span></small>`
+       <small>${e(c.teacher)} · ${e(c.short||'时间待核')} · <span class="${capCls}">${seatText}</span></small><span class="courseTags">${tags}</span>`
   const isP1=group?.[0]===c.id
   return `<article class="${compact?'subRow':''} ${isP1||isFixed?'inPlan':''}" data-hover="${c.id}" title="${e(c.time_place+'\n'+(s.notes[c.id]||c.examText))}">
     ${btn('detail',titleHtml,c.id,'course')}
@@ -101,9 +106,11 @@ function renderClassRow(c,{s,list,plan},compact=false) {
     ${btn('backup','备',c.id,'tiny tone5','加入备选')}</article>`
 }
 
-export function library({s,all,ui,list,plan}) {
+export function library({s,all,ui,list,plan,batch}) {
   const tokens=ui.q.trim().toLowerCase().replaceAll('星期','周').split(/\s+/).filter(Boolean)
   const result=all.filter(c=>{
+    if(batch?.code&&c.batch_code!==batch.code)return false
+    if(ui.nature&&ui.nature!=='all'&&natureLabel(c)!==ui.nature)return false
     if(ui.tab===4?!s.fixed.includes(c.id):ui.tab!==3&&c.type!==categories[ui.tab])return false
     if(ui.tab!==4&&blocked(c,s.banned))return false
     if(ui.star&&!starred(c,s.stars))return false
@@ -116,7 +123,7 @@ export function library({s,all,ui,list,plan}) {
 
   const map=new Map()
   for(const c of result) {
-    if(!map.has(c.key)) map.set(c.key,{key:c.key,name:c.name,credits:c.credits,nature:c.nature,tone:c.tone,items:[]})
+    if(!map.has(c.key)) map.set(c.key,{key:c.key,name:c.name,credits:c.credits,nature:natureLabel(c),batch:batchLabel(c),tone:c.tone,items:[]})
     map.get(c.key).items.push(c)
   }
   const bundles=[...map.values()]
@@ -159,7 +166,7 @@ export function library({s,all,ui,list,plan}) {
           <span class="bundleBar tone${b.tone}"></span>
           <div class="grow">
             <strong>${b.starred?'★ ':''}${e(b.name)}</strong>
-            <small>${b.credits}学分 · ${b.items.length} 个班${activeClass?' · '+e(activeClass):''}</small>
+            <small>${b.credits}学分 · ${b.items.length} 个班 · ${e(b.nature)} · ${e(b.batch)}${activeClass?' · '+e(activeClass):''}</small>
           </div>
           ${badge}
           <span class="chev">${icon('chevron-down')}</span>
@@ -218,6 +225,10 @@ export function planner(ctx) {
       ${btn('openCloudScan',icon('cloud-download')+'云端抓课','','tiny tone0','云端抓取最新课程 / 搜全校课')}${tool('reload','refresh-cw','刷新本地目录')}${tool('importCatalog','folder-input','合并课程目录')}</div>
       <div class="tabs">${categories.map((x,i)=>btn('tab',x,i,i===ui.tab?'active':'')).join('')}</div>
       <div class="search">${icon('search')}<input type="search" id="query" placeholder="搜索课程 / 教师 / 课号 / 教室" value="${e(ui.q)}"></div>
+      <div class="natureFilter" role="group" aria-label="课程性质筛选">
+        ${[['all','全部'],['必修','必修'],['选修','选修'],['其他','其他']].map(([value,label])=>
+          btn('natureFilter',label,value,ui.nature===value?'active':'')).join('')}
+      </div>
       <div class="row filters">${check('safe','隐藏冲突',ui.safe)}${check('open','仅看未满',ui.open)}
       ${btn('starOnly',icon('star'),'','tool '+(ui.star?'active':''),'只看星标')}</div>
       <div class="row sortBar">

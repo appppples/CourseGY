@@ -14,7 +14,18 @@ async function test(){
       time_place:`1-16周 星期${'一二三四五'[(i-1)%5]} 第${start}节-第${start+1}节`,
       batch_code:'test',batch_type:'02'}
   }
-  const catalog={courses,reference:[],batches:[{code:'test',name:'测试批次',type_code:'02'}],browsers:[]}
+  courses.general={class_id:'general',course_number:'GEN',course_name:'通选测试课',
+    teacher:'通选教师',credit:'2',capacity:'80',selected:'8',nature:'选修',
+    teaching_class_type:'XGXK',time_place:'1-16周 星期一 第3节-第4节',
+    batch_code:'general-batch',batch_type:'01'}
+  courses.other={class_id:'other',course_number:'OTH',course_name:'其他性质课',
+    teacher:'其他教师',credit:'1',capacity:'50',selected:'2',nature:'通识教育',
+    teaching_class_type:'XGXK',time_place:'1-16周 星期二 第3节-第4节',
+    batch_code:'general-batch',batch_type:'01'}
+  const catalog={courses,reference:[],batches:[
+    {code:'test',name:'专业课测试批次',type_code:'02'},
+    {code:'general-batch',name:'通选测试批次',type_code:'01'},
+  ],browsers:[]}
   let state={version:2,active:0,sound:false,sessionGuard:false,
     plans:[{name:'测试方案',groups:[['11','12'],['21'],['31'],['41'],['51'],['61']],later:['C02','C04','C06']}]}
   const errors=[]
@@ -91,6 +102,17 @@ async function test(){
     }
     await page.goto(base)
     await page.waitForSelector('.queueSection')
+    assert.equal(await row('general').count(),0,'general batch course is outside the selected professional batch')
+    await page.locator('header select[data-bind=batch]').selectOption('general-batch')
+    assert.equal(await row('general').count(),1,'selected general batch course is visible')
+    assert.equal(await row('11').count(),0,'professional course is outside the selected general batch')
+    assert.match(await page.locator('#library').innerText(),/选修/)
+    await page.locator('.natureFilter button[data-id=其他]').click()
+    assert.equal(await row('general').count(),0,'nature filter hides elective courses')
+    assert.equal(await row('other').count(),1,'other nature filter keeps non-required non-elective courses')
+    await page.locator('.natureFilter button[data-id=all]').click()
+    await page.locator('header select[data-bind=batch]').selectOption('test')
+    assert.equal(await row('11').count(),1,'switching back restores professional courses')
     assert.deepEqual(await queueKeys('priority'),['C01','C03','C05'])
     assert.deepEqual(await queueKeys('later'),['C02','C04','C06'])
     await bundle('C11').locator('.bundleHead').click()
